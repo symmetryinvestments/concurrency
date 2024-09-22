@@ -923,6 +923,251 @@ struct FlatMapSequenceReceiver(Sequence, Fun, Receiver) {
     }
 }
 
+auto detachLatest(Sequence, Fun)(Sequence s, Fun f) {
+    return DetachLatestSequence!(Sequence, Fun)(s, f);
+}
+
+struct DetachLatestSequence(Sequence, Fun) {
+    import std.traits : ReturnType;
+
+    alias Value = void;
+    alias Element = ReturnType!(Fun).Value;
+    Sequence s;
+    Fun f;
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = DetachLatestSequenceOp!(Sequence, Fun, Receiver)(s, f, receiver);
+        return op;
+    }
+}
+
+struct DetachLatestSequenceOp(Sequence, Fun, Receiver) {
+    import concurrency.sender : OpType;
+
+    alias Op = OpType!(Sequence, DetachLatestSequenceReceiver!(Sequence, Fun, Receiver));
+    Fun fun;
+    Receiver receiver;
+    Op op;
+    DetachLatestSequenceState state;
+
+    @disable this(ref return scope typeof(this) rhs);
+    @disable this(this);
+
+    @disable void opAssign(typeof(this) rhs) nothrow @safe @nogc;
+    @disable void opAssign(ref typeof(this) rhs) nothrow @safe @nogc;
+
+    this(Sequence sequence, Fun fun, Receiver receiver) {
+        this.fun = fun;
+        this.receiver = receiver;
+        op = sequence.connect(DetachLatestSequenceReceiver!(Sequence, Fun, Receiver)(this));
+    }
+    void start() nothrow {
+        op.start();
+    }
+}
+
+struct DetachLatestSequenceState() {
+    NextSender nextSender;
+    Op op;
+    StopSource stopSource;
+
+	enum Flags : size_t {
+		locked = 0x1,
+		running = 0x2, // there is a detached sender running
+		pending = 0x4, // there is a pending detached sender
+	}
+
+    void setNext(NextSender sender) {
+        // use some atomics to either:
+        // - start the sender immediately (after resetting the stopSource)
+        // - store the sender for later execution
+
+        // what we need to do is keep track of the amount of operations running
+        // (zero or one)
+
+
+
+        with (state.lock()) {
+            if (was(Flags.running)) {
+                // if there is already a sender running
+                // store the nextSender
+                nextSender = sender;
+                // TODO: check if release _sets_ the flag args passed in
+                // release lock, and set pending
+                release(Flags.pending);
+                // trigger the stopsource
+                stopSource.stop();
+            } else {
+                // if nothing is running
+                // reset stopSource
+                stopSource.reset();
+                
+                release(Flags.running);
+            }
+        }
+
+    }
+
+}
+
+struct DetachLatestSequenceReceiver(Sequence, Fun, Receiver) {
+    this(ref DetachLatestSequenceOp!(Sequence, Fun, Receiver) op) {
+        this.op = &op;
+    }
+    auto setNext(Sender)(Sender sender) {
+        return DetachLatestNextSender!(Sender, Receiver)(&op.state, sender, receiver);
+        // return sender.then(op.next);
+        // return a sender with a receiver that when setValue'd cancels the previous detached sender, waits for it to complete and starts the next sender detached
+    }
+    auto setValue() {
+        // TODO: when we receive a setValue here, we have to cancel the detached sender first
+        // before we propagate
+        op.receiver.setValue();
+    }
+    auto setDone() nothrow @safe {
+        // TODO: when we receive a setDone here, we have to cancel the detached sender first
+        // before we propagate
+        op.receiver.setDone();
+    }
+    auto setError(Throwable t) nothrow @safe {
+        // TODO: when we receive a setError here, we have to cancel the detached sender first
+        // before we propagate
+        op.receiver.setError(t);
+    }
+    auto getStopToken() nothrow @trusted {
+        return op.receiver.getStopToken();
+    }
+    auto getScheduler() nothrow @safe {
+        return op.receiver.getScheduler();
+    }
+}
+
+struct DetachLatestNextSender(Sender, NextReceiver) {
+    Sender sender;
+    NextReceiver nextReceiver;
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        // ensure NRVO
+        auto op = sender.connect(DetachLatestNextReceiver!(NextReceiver, Receiver)(nextReceiver, receiver));
+        return op;
+    }
+}
+
+struct DetachLatestNextReceiver(NextReceiver, Receiver) {
+    NextReceiver nextReceiver;
+    Receiver receiver;
+    auto setValue() {
+        state.setNext(nextReceiver.setNext(VoidSender()));
+
+        // signal that we are ready for the next value
+        receiver.setValue();
+    }
+    auto setDone() nothrow @safe {
+        // The previous detached operation is potentially still
+        // running.
+        // TODO: what to do here? Do we let the previous one run till completion?
+        // or do we cancel it? Which is kinda-of what detachLatest is, i.e. a
+        // new value was produced (cancellation), so we should terminate the previous
+        // item
+        state.setDone();
+        op.receiver.setDone();
+    }
+    auto setError(Throwable t) nothrow @safe {
+        // The previous detached operation is potentially still
+        // running.
+        // TODO: what to do here? Do we let the previous one run till completion?
+        // or do we cancel it? Which is kinda-of what detachLatest is, i.e. a
+        // new value was produced (cancellation), so we should terminate the previous
+        // item
+        op.receiver.setError(t);
+    }
+    auto receiver() nothrow @safe {
+        return &nextReceiver;
+    }
+    import concurrency.receiver : ForwardExtensionPoints;
+    mixin ForwardExtensionPoints!receiver;
+}
+
+auto flatMapLatest(Sequence, Fun)(Sequence s, Fun f) {
+    // TODO: this is effectively map.detachLatest.flatten
+    return FlatMapLatestSequence!(Sequence, Fun)(s, f);
+}
+
+struct FlatMapLatestSequence(Sequence, Fun) {
+    import std.traits : ReturnType;
+
+    alias Value = void;
+    alias Element = ReturnType!(Fun).Value;
+    Sequence s;
+    Fun f;
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = FlatMapLatestSequenceOp!(Sequence, Fun, Receiver)(s, f, receiver);
+        return op;
+    }
+}
+
+struct FlatMapLatestSequenceOp(Sequence, Fun, Receiver) {
+    import concurrency.sender : OpType;
+
+    alias Op = OpType!(Sequence, FlatMapLatestSequenceReceiver!(Sequence, Fun, Receiver));
+    Fun fun;
+    Receiver receiver;
+    Op op;
+
+    @disable this(ref return scope typeof(this) rhs);
+    @disable this(this);
+
+    @disable void opAssign(typeof(this) rhs) nothrow @safe @nogc;
+    @disable void opAssign(ref typeof(this) rhs) nothrow @safe @nogc;
+
+    this(Sequence sequence, Fun fun, Receiver receiver) {
+        this.fun = fun;
+        this.receiver = receiver;
+        op = sequence.connect(FlatMapLatestSequenceReceiver!(Sequence, Fun, Receiver)(this));
+    }
+    void start() nothrow {
+        op.start();
+    }
+}
+
+struct FlatMapLatestSequenceReceiver(Sequence, Fun, Receiver) {
+    FlatMapLatestSequenceOp!(Sequence, Fun, Receiver)* op;
+    this(ref FlatMapLatestSequenceOp!(Sequence, Fun, Receiver) op) {
+        this.op = &op;
+    }
+    auto setNext(Sender)(Sender sender) {
+
+        // return a sender with a receiver that when setValue'd cancels the previous detached sender, waits for it to complete and starts the next sender detached
+
+        // there is probably a lower level construct in here.
+        // a `detachLatest` perhaps, that simply runs the remainder of the chain detached
+
+
+        // this assumes the next sender can run separately
+        // what happens if it can't? it will simply be stuck executing the whole chain, with no latest to speak of
+        // the responsibility of ensuring the inner sequence/sender is non-blocking is entirely the programmers
+        // nothing bad will happen though.
+        // Besides the inner sequence/sender being naturally non-blocking, the programmer can always ensure the innner sequence/sender is run wherever is desired.
+        // for this reason we don't need to control the scheduler the inner sequence/sender is running on.
+
+        import concurrency.operations : then;
+        return op.receiver.setNext(sender.then(op.fun).flatten);
+    }
+    auto setValue() {
+        op.receiver.setValue();
+    }
+    auto setDone() nothrow @safe {
+        op.receiver.setDone();
+    }
+    auto setError(Throwable t) nothrow @safe {
+        op.receiver.setError(t);
+    }
+    auto getStopToken() nothrow @trusted {
+        return op.receiver.getStopToken();
+    }
+    auto getScheduler() nothrow @safe {
+        return op.receiver.getScheduler();
+    }
+}
+
 struct ScanSequenceTransformer(Fun, Seed) {
     Fun fun;
     Seed seed;
@@ -1277,11 +1522,69 @@ struct SlideSequenceOp(Sequence, Receiver) {
     }
 }
 
+// only emit an item from a Sequence if a particular timespan has passed without it emitting another item
+auto debounce(Sequence)(Sequence s, Duration d) {
+    return DebounceSequence!(Sequence)(s, d);
+
+
+        // the way to do debounce optimally is to set the initial timer when there is data
+        // then on the next item, don't reset the timer, but just mark that you have to
+        // wait more when it completes.
+        // when it does complete, continue with the next (smaller) wait period. If during that period
+        // there are other items, mark the additional time we have to wait as well. Do this until there is
+        // no additional time to wait, _then_ fire
+
+}
+
+struct DebounceSequence(Sequence) {
+    alias Value = void;
+    alias Element = Sequence.Element;
+
+    Sequence sequence;
+    Duration duration;
+
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        // ensure NRVO
+        auto op = DebounceSequenceOp!(Sequence, Receiver)(sequence, duration, receiver);
+        return op;
+    }
+}
+
+struct DebounceSequenceOp(Sequence, Receiver) {
+
+    Duration duration;
+    Receiver receiver;
+
+    this(Sequence sequence, Duration duration, Receiver receiver) {
+        // the tricky bit is that we want to run a timer when we get a value
+        // and _then_ complete the thing.
+        // and to cancel, or restart the timer
+
+        // that sounds like a .collect so we get the values and then a
+        // timer that we cancel (or reset or track time left and restart)
+
+        op = sequence.collect(&this.onNext).connect(receiver);
+    }
+
+    void start() {
+        op.start();
+    }
+
+    void onNext(Sequence.Element value) {
+        // store the value
+        // start a timer for duration that does a setNext on the receiver.
+
+
+        // Wait isnt debounce just a flatMapLatest with a timer?
+    }
+}
+
 // cron - create a sequence like interval but using cron spec
 
 // flatmap{latest,concat} - create a sequence that flattens
 
 // throttling ?
+// throttleLast is a lot like sample(source, interval(duration)) 
 
 // merge ?
 
