@@ -81,8 +81,13 @@ struct IOUringContext {
         ushort group = cast(ushort)res;
         ubyte[][] bufs;
         bufs.length = size;
+
+        // TODO: deallocate memory when context is stopped.
+        import core.sys.linux.sys.mman;
+
+        auto memory = cast(ubyte*)mmap(null, 4 * 1024 * size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         foreach(i; 0..size) {
-            bufs[i] = new ubyte[4 * 1024];
+            bufs[i] = memory[i * 4 * 1024 .. (i+1) * 4 * 1024];
         }
         io.putRingBuffers(bufs, group);
 
