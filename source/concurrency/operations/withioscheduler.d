@@ -20,7 +20,10 @@ private struct WithIOSchedulerReceiver(Receiver, Value, IOScheduler) {
 		}
 	} else {
 		void setValue(Value value) @safe {
-			receiver.setValue(value.copyOrMove);
+			setValue(value);
+		}
+		void setValue(ref Value value) @safe {
+			receiver.setValue(value);
 		}
 	}
 

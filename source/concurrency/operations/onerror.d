@@ -22,10 +22,14 @@ private struct OnErrorReceiver(Value, SideEffect, Receiver) {
 			receiver.setValue();
 		}
 
-	else
+	else {
 		void setValue(Value value) @safe {
-			receiver.setValue(value.copyOrMove);
+			setValue(value);
 		}
+		void setValue(ref Value value) @safe {
+			receiver.setValue(value);
+		}
+	}
 
 	void setDone() @safe nothrow {
 		receiver.setDone();

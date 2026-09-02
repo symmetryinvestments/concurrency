@@ -44,11 +44,14 @@ private struct ThenReceiver(Receiver, Value, Fun) {
 			fun(Value.init.expand);
 		});
 		void setValue(Value value) @safe {
+			return setValue(value);
+		}
+		void setValue(ref Value value) @safe {
 			static if (is(ReturnType!Fun == Result!T, T)) {
 				static if (isExpandable)
 					auto r = fun(value.expand);
 				else
-					auto r = fun(value.copyOrMove);
+					auto r = fun(value);
 				r.match!((Cancelled c) {
 					receiver.setDone();
 				}, (Exception e) {
@@ -57,21 +60,21 @@ private struct ThenReceiver(Receiver, Value, Fun) {
 					static if (is(typeof(v) == Completed)) {
 						receiver.setValue();
 					} else {
-						receiver.setValue(v.copyOrMove);
+						receiver.setValue(v);
 					}
 				});
 			} else static if (is(ReturnType!Fun == void)) {
 				static if (isExpandable)
 					fun(value.expand);
 				else
-					fun(value.copyOrMove);
+					fun(value);
 				receiver.setValue();
 			} else {
 				static if (isExpandable)
 					auto r = fun(value.expand);
 				else
-					auto r = fun(value.copyOrMove);
-				receiver.setValue(r.copyOrMove);
+					auto r = fun(value);
+				receiver.setValue(r);
 			}
 		}
 	}
