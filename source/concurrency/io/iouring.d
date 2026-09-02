@@ -551,6 +551,8 @@ private struct IOUringTimer {
 struct IOUringScheduler {
     import core.time : Duration;
     import std.socket : socket_t;
+    import concurrency.io.socket : Socket;
+
     shared (IOUringContext)* context;
 
     auto recv(socket_t fd, uint len = 0) @safe nothrow @nogc {
@@ -716,8 +718,9 @@ struct AcceptOperation(Receiver) {
     }
     void complete(const ref CompletionEntry entry) @safe nothrow {
         import std.socket : socket_t;
+        import concurrency.io.socket : Socket;
         if (entry.res >= 0) {
-            receiver.setValueOrError(Client(cast(socket_t)entry.res, addr, addrlen));
+            receiver.setValueOrError(Client(Socket(cast(socket_t)entry.res), addr, addrlen));
         } else {
             receiver.setErrno("Accept failed", -entry.res);
         }
@@ -726,7 +729,8 @@ struct AcceptOperation(Receiver) {
 
 struct ConnectSender {
     import std.socket : socket_t;
-    alias Value = socket_t;
+
+    alias Value = void;
     shared IOUringContext* context;
     socket_t fd;
     string address;
@@ -743,6 +747,7 @@ struct ConnectSender {
 
 struct ConnectOperation(Receiver) {
     import core.sys.posix.sys.socket;
+    import concurrency.io.socket : Socket;
     import std.socket : socket_t;
     version(Windows) {
         import core.sys.windows.windows;
@@ -773,7 +778,7 @@ struct ConnectOperation(Receiver) {
     }
     void complete(const ref CompletionEntry entry) @safe nothrow {
         if (entry.res >= 0) {
-            receiver.setValueOrError(cast(socket_t)entry.res);
+            receiver.setValue();
         } else {
             receiver.setErrno("Connect failed", -entry.res);
         }
@@ -818,7 +823,9 @@ struct WriteOperation(Receiver) {
 }
 
 struct SendSender {
+    import concurrency.io.socket : Socket;
     import std.socket : socket_t;
+
     alias Value = int;
     shared IOUringContext* context;
     socket_t fd;
@@ -834,7 +841,9 @@ struct SendSender {
 }
 
 struct SendOperation(Receiver) {
+    import concurrency.io.socket : Socket;
     import std.socket : socket_t;
+
     socket_t fd;
     const(ubyte)[] buffer;
     Receiver receiver;

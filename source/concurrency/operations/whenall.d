@@ -219,8 +219,11 @@ private struct WhenAllReceiver(Receiver, InnerValue, Value) {
 		return (state >> 3) == atomicLoad(this.state.senderCount);
 	}
 
-	static if (!is(InnerValue == void))
+	static if (!is(InnerValue == void)) {
 		void setValue(InnerValue value) @safe {
+			return setValue(value);
+		}
+		void setValue(ref InnerValue value) @safe {
 			with (state.bitfield.lock(Flags.value_produced, Counter.tick)) {
 				bool last = isLast(newState);
 				state.value.setValue(value, senderIndex);
@@ -229,8 +232,7 @@ private struct WhenAllReceiver(Receiver, InnerValue, Value) {
 					process(newState);
 			}
 		}
-
-	else
+	} else
 		void setValue() @safe {
 			with (state.bitfield.update(Flags.value_produced, Counter.tick)) {
 				bool last = isLast(newState);
@@ -263,7 +265,7 @@ private struct WhenAllReceiver(Receiver, InnerValue, Value) {
 		}
 	}
 
-	private void process(size_t newState) {
+	private void process(size_t newState) @safe {
 		state.cb.dispose();
 
 		if (state.receiver.getStopToken().isStopRequested)

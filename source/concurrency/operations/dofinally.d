@@ -24,7 +24,7 @@ private struct DoFinallyReceiver(Value, SideEffect, Receiver) {
 		}
 
 	else
-		void setValue(Value value) @safe {
+		void setValue(ref Value value) @safe {
 			sideEffect();
 			receiver.setValue(value.copyOrMove);
 		}

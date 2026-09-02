@@ -98,10 +98,10 @@ void setValueOrError(Receiver, T)(auto ref Receiver receiver,
 	import std.traits;
 	import concurrency.utils;
 	static if (hasFunctionAttributes!(receiver.setValue, "nothrow")) {
-		receiver.setValue(value.copyOrMove);
+		receiver.setValue(value);
 	} else {
 		try {
-			receiver.setValue(value.copyOrMove);
+			receiver.setValue(value);
 		} catch (Exception e) {
 			receiver.setError(e);
 		} catch (Throwable t) {
