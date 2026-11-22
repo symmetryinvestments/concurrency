@@ -1,0 +1,17 @@
+.dub
+docs.json
+__dummy.html
+docs/
+/http-framer
+http-framer.so
+http-framer.dylib
+http-framer.dll
+libhttp-framer.a
+http-framer.a
+http-framer.lib
+http-framer-test-*
+*.exe
+*.pdb
+*.o
+*.obj
+*.lst

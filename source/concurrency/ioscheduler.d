@@ -119,3 +119,11 @@ class IOSchedulerObject(S) : IOSchedulerObjectBase {
 IOSchedulerObjectBase toIOSchedulerObject(S)(S scheduler) {
 	return new IOSchedulerObject!(S)(scheduler);
 }
+
+static assert(isIOScheduler!NullIOScheduler);
+static assert(!__traits(compiles, NullIOScheduler.init.recv(socket_t.init, 0)));
+static assert(!__traits(compiles, NullIOScheduler.init.accept(socket_t.init)));
+static assert(!__traits(compiles, NullIOScheduler.init.connect(socket_t.init, "", cast(ushort) 0)));
+static assert(!__traits(compiles, NullIOScheduler.init.send(socket_t.init, (const(ubyte)[]).init)));
+static assert(!__traits(compiles, NullIOScheduler.init.read(SocketHandle.init, (ubyte[]).init, 0)));
+static assert(!__traits(compiles, NullIOScheduler.init.write(SocketHandle.init, (const(ubyte)[]).init, 0)));

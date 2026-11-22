@@ -1,0 +1,13 @@
+name "http-framer"
+description "A minimal D application."
+authors "Sebastiaan Koppe"
+copyright "Copyright © 2026, Sebastiaan Koppe"
+license "MIT"
+dependency "concurrency" path="../.."
+
+configuration "unittest" {
+	dependency "unit-threaded" version="*"
+	targetType "executable"
+	dflags "-dip1000"
+	lflags "/EXPORT:concurrency_getLocalThreadExecutor" "/EXPORT:concurrency_globalStopSourcePointer" platform="windows"
+}
