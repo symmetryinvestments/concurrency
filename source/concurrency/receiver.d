@@ -93,15 +93,22 @@ void setValueOrError(Receiver)(auto ref Receiver receiver) @trusted nothrow {
 }
 
 void setValueOrError(Receiver, T)(auto ref Receiver receiver,
-                                  auto ref T value) @trusted nothrow {
+                                  auto ref T value) @trusted {
 	pragma(inline, true)
+	import std.algorithm : move;
 	import std.traits;
 	import concurrency.utils;
 	static if (hasFunctionAttributes!(receiver.setValue, "nothrow")) {
-		receiver.setValue(value);
+		static if (__traits(compiles, receiver.setValue(value)))
+			receiver.setValue(value);
+		else
+			receiver.setValue(value.move);
 	} else {
 		try {
-			receiver.setValue(value);
+			static if (__traits(compiles, receiver.setValue(value)))
+				receiver.setValue(value);
+			else
+				receiver.setValue(value.move);
 		} catch (Exception e) {
 			receiver.setError(e);
 		} catch (Throwable t) {
