@@ -137,7 +137,8 @@ struct ListElement(T) {
 
 enum TimerCommand : ushort {
 	Register = 1,
-	Cancel = 2,
+	Armed = 2,
+	Cancel = 3,
 }
 
 struct TimingWheels(T) {
@@ -296,6 +297,7 @@ struct TimingWheels(T) {
 		debug(timingwheels)
 			safe_tracef("cancel timer, l:%d, s:%d", level_index, slot_index);
 		dl_unlink(timer, &levels[level_index].slots[slot_index].head);
+		timer.position = 0xffff;
 		totalTimers--;
 
 		return true;
@@ -540,8 +542,10 @@ struct TimingWheels(T) {
 	auto r = w.advance(255, timers);
 	assert(timers is null);
 	w.cancel(&timer0);
+	assert(timer0.position == 0xffff);
+	assert(w.schedule(&timer0, 1));
 	r = w.advance(1, timers);
-	assert(timers is null);
+	assert(timers is &timer0);
 	w.cancel(&timer1);
 }
 
