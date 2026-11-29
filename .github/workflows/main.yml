@@ -8,17 +8,17 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        dc: [dmd-latest, ldc-latest, dmd-2.107.1, ldc-1.37.0]
+        dc: [dmd-latest, ldc-latest, dmd-2.113.1, ldc-1.42.0]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
       - name: Install D compile
-        uses: dlang-community/setup-dlang@v1.3.0
+        uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.dc }}
 
-      - uses: actions/cache@v3
+      - uses: actions/cache@v6
         with:
           path: ~/.dub
           key: ${{ runner.os }}-dub-${{ hashFiles('**/dub.selections.json') }}
