@@ -94,8 +94,9 @@ struct LetValueOp(Sender, Fun, Receiver) {
             return localFun();
         }
     } else {
-        void next(Sender.Value value, Receiver receiver) @trusted nothrow {
+        void next(ref Sender.Value value, Receiver receiver) @trusted nothrow {
             import concurrency.sender : emplaceOperationalState;
+            import std.algorithm : move;
 
             this.value = value.copyOrMove;
             try {
@@ -124,9 +125,12 @@ struct LetValueReceiver(Value, Receiver) {
             next(receiver);
         }
     } else {
-        void delegate(Value, Receiver) @trusted nothrow next;
+        void delegate(ref Value, Receiver) @trusted nothrow next;
         void setValue(Value value) @safe nothrow {
-            next(value.copyOrMove, receiver);
+            next(value, receiver);
+        }
+        void setValue(ref Value value) @safe nothrow {
+            next(value, receiver);
         }
     }
 

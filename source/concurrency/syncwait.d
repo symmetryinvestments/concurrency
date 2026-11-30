@@ -40,12 +40,16 @@ package struct SyncWaitReceiver2(Value) {
 		void setValue() nothrow @safe {
 			state.worker.stop();
 		}
-
-	else
+	else {
+		void setValue(ref Value value) nothrow @trusted {
+			state.result = value.copyOrMove;
+			state.worker.stop();
+		}
 		void setValue(Value value) nothrow @trusted {
 			state.result = value.copyOrMove;
 			state.worker.stop();
 		}
+	}
 
 	auto getStopToken() nothrow @safe @nogc {
 		return stopSource.token();
