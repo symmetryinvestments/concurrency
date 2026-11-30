@@ -57,12 +57,6 @@ package struct SyncWaitReceiver2(Value) {
 	}
 }
 
-template isA(T) {
-	bool isA(S)(ref S s) if (isSumType!S) {
-		return std.sumtype.match!((ref T t) => true, (ref x) => false)(s);
-	}
-}
-
 struct Cancelled {
 }
 
@@ -85,15 +79,15 @@ struct Result(T) {
 	}
 
 	bool isCancelled() {
-		return result.isA!Cancelled;
+		return result.has!Cancelled;
 	}
 
 	bool isError() {
-		return result.isA!Exception;
+		return result.has!Exception;
 	}
 
 	bool isOk() {
-		return result.isA!Value;
+		return result.has!Value;
 	}
 
 	auto value() {
