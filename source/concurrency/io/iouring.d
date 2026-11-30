@@ -548,7 +548,6 @@ struct IOUringScheduler {
     import std.socket : socket_t;
     shared (IOUringContext)* context;
 
-    // TODO for sockets we should probably use recv/send and for files read/write :shrug:
     auto recv(socket_t fd, uint len = 0) @safe nothrow @nogc {
         return RecvRegisteredBufferSender(context, fd, len);
     }
@@ -557,6 +556,7 @@ struct IOUringScheduler {
         return ReadSender(context, fd, buffer, len);
     }
 
+    // TODO: read should be used for files only
     auto read(socket_t fd, ubyte[] buffer, long len = 0) @safe nothrow @nogc {
         return ReadSender(context, fd, buffer, len);
     }
@@ -569,12 +569,22 @@ struct IOUringScheduler {
         return ConnectSender(context, fd, address, port);
     }
 
+    auto send(socket_t fd, const(ubyte)[] buffer) @safe nothrow @nogc {
+        // TODO: potentially add MsgFlags
+        return SendSender(context, fd, buffer);
+    }
+
+    // TODO: write should be used for files only
     auto write(socket_t fd, const(ubyte)[] buffer, long offset = 0) @safe nothrow @nogc {
         return WriteSender(context, fd, buffer, offset);
     }
 
     auto close(socket_t fd) @safe nothrow @nogc {
         return CloseSender(context, fd);
+    }
+
+    auto nop() @safe nothrow @nogc {
+        return NopSender(context);
     }
 
     auto schedule() @safe nothrow @nogc {
@@ -798,6 +808,42 @@ struct WriteOperation(Receiver) {
             receiver.setDone();
         } else {
             receiver.setErrno("Write failed", -entry.res);
+        }
+    }
+}
+
+struct SendSender {
+    import std.socket : socket_t;
+    alias Value = int;
+    shared IOUringContext* context;
+    socket_t fd;
+    const(ubyte)[] buffer;
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        // ensure NRVO
+        auto op = CancellableOperation!(SendOperation!Receiver)(
+            context,
+            SendOperation!(Receiver)(fd, buffer, receiver)
+        );
+        return op;
+    }
+}
+
+struct SendOperation(Receiver) {
+    import std.socket : socket_t;
+    socket_t fd;
+    const(ubyte)[] buffer;
+    Receiver receiver;
+    void submit(ref SubmissionEntry entry) @safe nothrow {
+        // TODO: potentially add MsgFlags
+        entry.prepSend(fd, buffer);
+    }
+    void complete(const ref CompletionEntry entry) @safe nothrow {
+        if (entry.res > 0) {
+            receiver.setValueOrError(entry.res);
+        } else if (entry.res == 0) {
+            receiver.setDone();
+        } else {
+            receiver.setErrno("Send failed", -entry.res);
         }
     }
 }
