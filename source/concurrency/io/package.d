@@ -1,6 +1,5 @@
 module concurrency.io;
 
-import concurrency.io.iouring;
 import concurrency.ioscheduler : Client;
 import concurrency.io.socket : Socket;
 
@@ -8,8 +7,13 @@ public import concurrency.io.buffer : ManagedBuffer, ManagedBufferView, view;
 
 import std.socket : socket_t;
 
-version (linux)
+version (linux) {
+    import concurrency.io.iouring : IOUringContext;
     alias IOContext = IOUringContext;
+} else version (Windows) {
+    import concurrency.io.iocp : IOCPContext;
+    alias IOContext = IOCPContext;
+}
 
 auto recvAsync(ref Socket socket, uint len = 0) @safe nothrow @nogc {
     return RecvAsyncRegisteredBufferSender(&socket, len);
