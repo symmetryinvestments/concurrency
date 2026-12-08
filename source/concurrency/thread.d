@@ -8,6 +8,7 @@ import concurrency.scheduler : Timer;
 import core.time : Duration;
 import concurrency.data.queue.waitable;
 import concurrency.data.queue.mpsc;
+import core.thread : Thread;
 
 // a mixin for OS-specific visibility
 private mixin template getLocalThreadExecutorImpl() {
@@ -261,64 +262,96 @@ private Semaphore localSemaphore() {
 	return semaphore;
 }
 
+private enum spawnedThreadReapInterval = 64;
+
+private final class SpawnedThread : Thread {
+	private {
+		VoidDelegate work;
+		shared SpawnedThread nextCompleted;
+	}
+
+	this(VoidDelegate work) @trusted nothrow {
+		this.work = work;
+		super(&run);
+	}
+
+	private void run() {
+		scope(exit)
+			spawnedThreadReaper.complete(this);
+		work();
+	}
+}
+
+private struct SpawnedThreadReaper {
+	private {
+		shared SpawnedThread completed;
+		shared size_t spawns;
+	}
+
+	void complete(SpawnedThread thread) nothrow @nogc @trusted {
+		import concurrency.utils : casWeak;
+		import core.atomic : atomicLoad;
+
+		auto sharedThread = cast(shared) thread;
+		shared SpawnedThread head;
+		do {
+			head = atomicLoad(completed);
+			sharedThread.nextCompleted = head;
+		} while (!casWeak(&completed, head, sharedThread));
+	}
+
+	private SpawnedThread takeCompleted() nothrow @nogc @trusted {
+		import core.atomic : atomicExchange;
+
+		return cast(SpawnedThread) atomicExchange(
+			&completed, cast(shared SpawnedThread) null);
+	}
+
+	bool reapIsDue() nothrow @nogc {
+		import core.atomic : atomicOp;
+
+		return atomicOp!"+="(spawns, 1) % spawnedThreadReapInterval == 0;
+	}
+
+	void reap() nothrow {
+		auto thread = takeCompleted();
+		while (thread !is null) {
+			auto next = cast(SpawnedThread) thread.nextCompleted;
+			thread.nextCompleted = null;
+			try {
+				thread.join(false);
+			} catch (Throwable) {
+				// The list contains only threads which reached scope(exit), so join
+				// should not fail. Keep this nothrow primitive best-effort if it does.
+			}
+			thread = next;
+		}
+	}
+}
+
+// The reaper is process-wide. A regular module variable would be thread-local,
+// giving each worker a separate completion stack.
+private __gshared SpawnedThreadReaper spawnedThreadReaper;
+
+package void reapCompletedThreads() nothrow {
+	spawnedThreadReaper.reap();
+}
+
+private void startNewThread(VoidDelegate fn) @system nothrow {
+	if (spawnedThreadReaper.reapIsDue())
+		spawnedThreadReaper.reap();
+	new SpawnedThread(fn).start();
+}
+
 package void executeInNewThread(VoidFunction fn) @system nothrow {
 	import concurrency.utils : closure;
-	import core.thread : Thread, thread_detachThis, thread_detachInstance;
-	version(Posix)
-		import core.sys.posix.pthread : pthread_detach, pthread_self;
-
-	auto t =
-		new Thread(cast(void delegate()) closure((VoidFunction fn) @trusted {
-			fn();
-			version(Posix)
-				pthread_detach(
-					pthread_self
-				);
-		}, fn)).start();
-	try {
-		/*
-      the isDaemon is really only a protecting against a race condition in druntime,
-      which is only introduced because I am detaching the thread, which I need to do
-      if I don't want to leak memory.
-
-      If the isDaemon fails because the Thread is gone (unlikely) than it can't
-      trigger unwanted behavior the isDaemon is preventing in the first place.
-
-      So it is fine if the exception is ignored.
-     */
-		t.isDaemon =
-			true; // is needed because of pthread_detach (otherwise there is a race between druntime joining and the thread exiting)
-	} catch (Exception e) {}
+	startNewThread(cast(VoidDelegate) closure((VoidFunction fn) @trusted {
+		fn();
+	}, fn));
 }
 
 package void executeInNewThread(VoidDelegate fn) @system nothrow {
-	import concurrency.utils : closure;
-	import core.thread : Thread, thread_detachThis, thread_detachInstance;
-	version(Posix)
-		import core.sys.posix.pthread : pthread_detach, pthread_self;
-
-	auto t =
-		new Thread(cast(void delegate()) closure((VoidDelegate fn) @trusted {
-			fn();
-			version(Posix)
-				pthread_detach(
-					pthread_self
-				);
-		}, fn)).start();
-	try {
-		/*
-      the isDaemon is really only a protecting against a race condition in druntime,
-      which is only introduced because I am detaching the thread, which I need to do
-      if I don't want to leak memory.
-
-      If the isDaemon fails because the Thread is gone (unlikely) then it can't
-      trigger unwanted behavior the isDaemon is preventing in the first place.
-
-      So it is fine if the exception is ignored.
-    */
-		t.isDaemon =
-			true; // is needed because of pthread_detach (otherwise there is a race between druntime joining and the thread exiting)
-	} catch (Exception e) {}
+	startNewThread(fn);
 }
 
 class ThreadExecutor : Executor {
