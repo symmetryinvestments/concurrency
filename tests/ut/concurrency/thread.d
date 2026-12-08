@@ -85,3 +85,21 @@ unittest {
 	import concurrency.utils;
 	dynamicLoadRaw!concurrency_getLocalThreadExecutor.should.not == null;
 }
+
+@("executeInNewThread.reapsCompletedThreads") @system
+unittest {
+	import core.sync.semaphore : Semaphore;
+
+	auto done = new Semaphore;
+	auto executor = new ThreadExecutor;
+	foreach (_; 0 .. 256)
+		executor.execute(cast(void delegate() shared @safe) { done.notify(); });
+	foreach (_; 0 .. 256)
+		done.wait();
+
+	// Cross several more reaping intervals after all prior work completed.
+	foreach (_; 0 .. 128)
+		executor.execute(cast(void delegate() shared @safe) { done.notify(); });
+	foreach (_; 0 .. 128)
+		done.wait();
+}
