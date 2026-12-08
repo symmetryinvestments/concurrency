@@ -257,6 +257,24 @@ version (Windows) {
     }
 
     @safe
+    @("iocp.timer.wheel.deadlines")
+    unittest {
+        import core.time : MonoTime;
+
+        auto io = IOContext.construct(4);
+        immutable start = MonoTime.currTime;
+        auto elapsed = io.run(whenAll(
+            ScheduleAfter(4.msecs).then(() @safe shared => MonoTime.currTime - start),
+            ScheduleAfter(300.msecs).then(() @safe shared => MonoTime.currTime - start),
+        )).syncWait().value;
+        assert(elapsed[0] >= 4.msecs);
+        assert(elapsed[1] >= 300.msecs);
+        assert(elapsed[0] <= elapsed[1]);
+
+        io.run(ScheduleAfter(1.msecs)).syncWait().assumeOk;
+    }
+
+    @safe
     @("iocp.timer.cancel")
     unittest {
         auto io = IOContext.construct(4);

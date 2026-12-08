@@ -7,12 +7,13 @@ import concurrency.io.socket : Socket;
 import concurrency.ioscheduler : Client;
 import concurrency.receiver : setValueOrError;
 import concurrency.stoptoken : StopCallback;
+import concurrency.timingwheels : ListElement, TimingWheels;
 import core.atomic : atomicFetchAdd, atomicFetchSub, atomicLoad;
 import core.stdc.stdlib : malloc, free;
 import core.sys.windows.mswsock : WSAID_ACCEPTEX, WSAID_CONNECTEX;
 import core.sys.windows.windows;
 import core.sys.windows.winsock2 : WSAIoctl;
-import core.time : Duration, MonoTime, hnsecs, msecs;
+import core.time : Duration, MonoTime, msecs;
 import std.socket : socket_t;
 import std.windows.syserror : WindowsException;
 
@@ -119,13 +120,22 @@ private struct Request {
     Request* prev;
     Request* next;
     socket_t fd;
-    MonoTime deadline;
+    WheelTimer* timer;
     bool cancellationRequested;
     void delegate() nothrow begin;
     bool delegate() nothrow stopped;
     void delegate(DWORD, DWORD) nothrow complete;
 }
 static assert(Request.overlapped.offsetof == 0);
+
+private struct TimerData {
+    Request* request;
+    MonoTime deadline;
+}
+
+private alias WheelTimer = ListElement!TimerData;
+private enum timerTick = 1.msecs;
+private enum unitsPerTick = timerTick.total!"hnsecs";
 
 /// Windows TCP and timer context. Drive it on the thread that constructed it,
 /// with one run at a time.
@@ -138,6 +148,10 @@ struct IOCPContext {
     private DWORD driverThread;
     private Request* io;
     private Request* timers;
+    private TimingWheels!TimerData timerWheel;
+    private MonoTime timerEpoch;
+    private ulong timerEpochTime;
+    private ulong nextTimerCheck;
     private shared size_t outstanding;
     private bool running;
 
@@ -150,7 +164,10 @@ struct IOCPContext {
         auto port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0, 1);
         if (port is null)
             throw new WindowsException(GetLastError(), "CreateIoCompletionPort");
-        return IOCPContext(port, lastContextId.atomicFetchAdd(1) + 1, GetCurrentThreadId());
+        auto context = IOCPContext(port, lastContextId.atomicFetchAdd(1) + 1, GetCurrentThreadId());
+        // The wheel requires a positive clock origin. Its clock is relative to MonoTime.
+        context.timerWheel.initialize(1);
+        return context;
     }
 
     ~this() @trusted nothrow {
@@ -226,6 +243,9 @@ struct IOCPContext {
         for (auto request = timers; request !is null;) {
             auto next = request.next;
             if (all || request.stopped()) {
+                auto removed = timerWheel.cancel(request.timer);
+                assert(removed);
+                nextTimerCheck = 0;
                 unlink(timers, request);
                 finish(request, 0, ERROR_OPERATION_ABORTED);
             }
@@ -234,48 +254,92 @@ struct IOCPContext {
     }
 
     private void expireTimers() nothrow {
+        if (timers is null)
+            return;
+
         auto now = MonoTime.currTime;
-        while (timers !is null && timers.deadline <= now) {
-            auto request = timers;
-            unlink(timers, request);
-            finish(request, 0, 0);
+        auto wheelNow = nowOnWheel(now);
+        while (timers !is null) {
+            auto checkTime = timerCheckTime();
+            if (wheelNow < checkTime)
+                return;
+
+            // Advance one due slot or cascade at a time to keep overdue timers
+            // from different slots in tick order.
+            auto ticks = (checkTime - timerWheel.currStdTime(timerTick)) / unitsPerTick;
+            WheelTimer* expired;
+            timerWheel.advance(ticks, expired);
+            nextTimerCheck = 0;
+            while (expired !is null) {
+                auto next = expired.next;
+                auto request = expired.userdata.request;
+                if (expired.userdata.deadline <= now) {
+                    unlink(timers, request);
+                    finish(request, 0, 0);
+                } else {
+                    // MonoTime can be finer than Duration's 100 ns units.
+                    scheduleTimer(expired);
+                }
+                expired = next;
+            }
         }
     }
 
     private DWORD waitTimeout() nothrow {
         if (timers is null)
             return INFINITE;
-        auto remaining = timers.deadline - MonoTime.currTime;
-        if (remaining <= Duration.zero)
+
+        auto now = nowOnWheel(MonoTime.currTime);
+        auto checkTime = timerCheckTime();
+        if (now >= checkTime)
             return 0;
-        auto units = remaining.total!"hnsecs";
-        auto ms = (units - 1) / 10_000 + 1;
-        return cast(DWORD) (ms < INFINITE ? ms : INFINITE - 1);
+        return cast(DWORD) ((checkTime - now - 1) / unitsPerTick + 1);
     }
 
-    private void addTimer(Request* request) nothrow {
-        Request* before;
-        auto after = timers;
-        while (after !is null && after.deadline <= request.deadline) {
-            before = after;
-            after = after.next;
+    private ulong nowOnWheel(MonoTime time) nothrow {
+        return timerEpochTime + cast(ulong) (time - timerEpoch).total!"hnsecs";
+    }
+
+    private ulong timerCheckTime() nothrow {
+        if (nextTimerCheck == 0) {
+            auto wheelTime = timerWheel.currStdTime(timerTick);
+            auto untilCheck = timerWheel.timeUntilNextEvent(timerTick, wheelTime).get;
+            nextTimerCheck = wheelTime + untilCheck.total!"hnsecs";
         }
-        request.prev = before;
-        request.next = after;
-        if (before is null)
-            timers = request;
-        else
-            before.next = request;
-        if (after !is null)
-            after.prev = request;
+        return nextTimerCheck;
     }
 
-    private void trackIO(Request* request) nothrow {
+    private void addTimer(Request* request, WheelTimer* timer) nothrow {
+        auto now = MonoTime.currTime;
+        if (timer.userdata.deadline <= now) {
+            finish(request, 0, 0);
+            return;
+        }
+
+        if (timers is null) {
+            // Idle time does not advance an empty wheel.
+            timerEpoch = now;
+            timerEpochTime = timerWheel.currStdTime(timerTick);
+        }
+        request.timer = timer;
+        link(timers, request);
+        scheduleTimer(timer);
+    }
+
+    private void scheduleTimer(WheelTimer* timer) nothrow {
+        auto remaining = nowOnWheel(timer.userdata.deadline) - timerWheel.currStdTime(timerTick);
+        auto ticks = remaining == 0 ? 1 : (remaining - 1) / unitsPerTick + 1;
+        auto scheduled = timerWheel.schedule(timer, ticks);
+        assert(scheduled);
+        nextTimerCheck = 0;
+    }
+
+    private static void link(ref Request* head, Request* request) nothrow {
         request.prev = null;
-        request.next = io;
-        if (io !is null)
-            io.prev = request;
-        io = request;
+        request.next = head;
+        if (head !is null)
+            head.prev = request;
+        head = request;
     }
 
     private static void unlink(ref Request* head, Request* request) nothrow {
@@ -440,6 +504,9 @@ private struct RequestOp(Kind kind, Receiver) {
     Request request;
     shared StopCallback callback;
 
+    static if (kind == Kind.timer) {
+        WheelTimer timer;
+    }
     static if (kind == Kind.recv || kind == Kind.managedRecv || kind == Kind.send) {
         WSABuffer wsabuf;
     }
@@ -466,8 +533,10 @@ private struct RequestOp(Kind kind, Receiver) {
         request.begin = &begin;
         request.stopped = &stopped;
         request.complete = &complete;
-        static if (kind == Kind.timer)
-            request.deadline = MonoTime.currTime + (sender.duration > Duration.zero ? sender.duration : Duration.zero);
+        static if (kind == Kind.timer) {
+            auto deadline = MonoTime.currTime + (sender.duration > Duration.zero ? sender.duration : Duration.zero);
+            timer.userdata = TimerData(&request, deadline);
+        }
         auto error = sender.context.post(request);
         if (error != 0)
             receiver.setError(new WindowsException(error, "PostQueuedCompletionStatus"));
@@ -491,7 +560,7 @@ private struct RequestOp(Kind kind, Receiver) {
         }
 
         static if (kind == Kind.timer) {
-            context.addTimer(&request);
+            context.addTimer(&request, &timer);
         } else static if (kind == Kind.nop) {
             context.finish(&request, 0, 0);
         } else static if (kind == Kind.close) {
@@ -514,7 +583,7 @@ private struct RequestOp(Kind kind, Receiver) {
             }
             error = submit();
             if (error == 0 || error == ERROR_IO_PENDING)
-                context.trackIO(&request);
+                context.link(context.io, &request);
             else
                 context.finish(&request, 0, error);
         }
