@@ -211,13 +211,13 @@ struct IOCPContext {
                 auto request = cast(Request*) overlapped;
                 if (key == Packet.start) {
                     if (stopping)
-                        finish(request, 0, ERROR_OPERATION_ABORTED);
+                        (cast(shared) this).finish(request, 0, ERROR_OPERATION_ABORTED);
                     else
                         request.begin();
                 } else {
                     assert(key == Packet.socketCompletion);
                     unlink(io, request);
-                    finish(request, bytes, error);
+                    (cast(shared) this).finish(request, bytes, error);
                 }
             } else if (ok) {
                 assert(key == Packet.wakeup || key == Packet.stop);
@@ -247,7 +247,7 @@ struct IOCPContext {
                 assert(removed);
                 nextTimerCheck = 0;
                 unlink(timers, request);
-                finish(request, 0, ERROR_OPERATION_ABORTED);
+                (cast(shared) this).finish(request, 0, ERROR_OPERATION_ABORTED);
             }
             request = next;
         }
@@ -258,7 +258,7 @@ struct IOCPContext {
             return;
 
         auto now = MonoTime.currTime;
-        auto wheelNow = nowOnWheel(now);
+        auto wheelNow = (cast(shared) this).nowOnWheel(now);
         while (timers !is null) {
             auto checkTime = timerCheckTime();
             if (wheelNow < checkTime)
@@ -275,10 +275,10 @@ struct IOCPContext {
                 auto request = expired.userdata.request;
                 if (expired.userdata.deadline <= now) {
                     unlink(timers, request);
-                    finish(request, 0, 0);
+                    (cast(shared) this).finish(request, 0, 0);
                 } else {
                     // MonoTime can be finer than Duration's 100 ns units.
-                    scheduleTimer(expired);
+                    (cast(shared) this).scheduleTimer(expired);
                 }
                 expired = next;
             }
@@ -289,15 +289,15 @@ struct IOCPContext {
         if (timers is null)
             return INFINITE;
 
-        auto now = nowOnWheel(MonoTime.currTime);
+        auto now = (cast(shared) this).nowOnWheel(MonoTime.currTime);
         auto checkTime = timerCheckTime();
         if (now >= checkTime)
             return 0;
         return cast(DWORD) ((checkTime - now - 1) / unitsPerTick + 1);
     }
 
-    private ulong nowOnWheel(MonoTime time) nothrow {
-        return timerEpochTime + cast(ulong) (time - timerEpoch).total!"hnsecs";
+    private ulong nowOnWheel(MonoTime time) shared nothrow {
+        return timerEpochTime + cast(ulong) (time - cast(MonoTime) timerEpoch).total!"hnsecs";
     }
 
     private ulong timerCheckTime() nothrow {
@@ -309,7 +309,8 @@ struct IOCPContext {
         return nextTimerCheck;
     }
 
-    private void addTimer(Request* request, WheelTimer* timer) nothrow {
+    // Start packets run on the driver thread, which owns the timer wheel and lists.
+    private void addTimer(Request* request, WheelTimer* timer) shared nothrow {
         auto now = MonoTime.currTime;
         if (timer.userdata.deadline <= now) {
             finish(request, 0, 0);
@@ -319,27 +320,27 @@ struct IOCPContext {
         if (timers is null) {
             // Idle time does not advance an empty wheel.
             timerEpoch = now;
-            timerEpochTime = timerWheel.currStdTime(timerTick);
+            timerEpochTime = (cast() timerWheel).currStdTime(timerTick);
         }
         request.timer = timer;
-        link(timers, request);
+        timers = cast(shared) link(cast(Request*) timers, request);
         scheduleTimer(timer);
     }
 
-    private void scheduleTimer(WheelTimer* timer) nothrow {
-        auto remaining = nowOnWheel(timer.userdata.deadline) - timerWheel.currStdTime(timerTick);
+    private void scheduleTimer(WheelTimer* timer) shared nothrow {
+        auto remaining = nowOnWheel(timer.userdata.deadline) - (cast() timerWheel).currStdTime(timerTick);
         auto ticks = remaining == 0 ? 1 : (remaining - 1) / unitsPerTick + 1;
-        auto scheduled = timerWheel.schedule(timer, ticks);
+        auto scheduled = (cast() timerWheel).schedule(timer, ticks);
         assert(scheduled);
         nextTimerCheck = 0;
     }
 
-    private static void link(ref Request* head, Request* request) nothrow {
+    private static Request* link(Request* head, Request* request) nothrow {
         request.prev = null;
         request.next = head;
         if (head !is null)
             head.prev = request;
-        head = request;
+        return request;
     }
 
     private static void unlink(ref Request* head, Request* request) nothrow {
@@ -352,7 +353,20 @@ struct IOCPContext {
         request.next = request.prev = null;
     }
 
-    private void finish(Request* request, DWORD bytes, DWORD error) nothrow {
+    private void submitSocket(Operation)(ref Request request, ref Operation operation) shared nothrow {
+        auto error = associate(operation.fd, cast(HANDLE) port, contextId);
+        if (error == 0) {
+            error = operation.submit(request.overlapped);
+            if (error == 0 || error == ERROR_IO_PENDING) {
+                request.fd = operation.fd;
+                io = cast(shared) link(cast(Request*) io, &request);
+                return;
+            }
+        }
+        finish(&request, 0, error);
+    }
+
+    private void finish(Request* request, DWORD bytes, DWORD error) shared nothrow {
         outstanding.atomicFetchSub(1);
         request.complete(bytes, error);
     }
@@ -420,11 +434,11 @@ struct IOCPScheduler {
     }
 
     auto scheduleAfter(Duration duration) @safe nothrow @nogc {
-        return RequestSender!(Kind.timer)(context, socket_t.init, duration);
+        return TimerSender(context, duration);
     }
 
     auto recv(socket_t fd, uint len = 0) @safe nothrow @nogc {
-        return RequestSender!(Kind.managedRecv)(context, fd, len);
+        return ManagedReceiveSender(context, fd, len);
     }
 
     auto recv(socket_t fd, ubyte[] buffer, long offset = 0) @safe nothrow @nogc {
@@ -432,7 +446,7 @@ struct IOCPScheduler {
     }
 
     auto read(socket_t fd, ubyte[] buffer, long offset = 0) @safe nothrow @nogc {
-        return RequestSender!(Kind.recv)(context, fd, buffer, offset);
+        return ReceiveSender(context, fd, buffer, offset);
     }
 
     auto send(socket_t fd, const(ubyte)[] buffer) @safe nothrow @nogc {
@@ -440,104 +454,62 @@ struct IOCPScheduler {
     }
 
     auto write(socket_t fd, const(ubyte)[] buffer, long offset = 0) @safe nothrow @nogc {
-        return RequestSender!(Kind.send)(context, fd, buffer, offset);
+        return SendSender(context, fd, buffer, offset);
     }
 
     auto accept(socket_t fd) @safe nothrow @nogc {
-        return RequestSender!(Kind.accept)(context, fd);
+        return AcceptSender(context, fd);
     }
 
     auto connect(socket_t fd, string address, ushort port) @safe nothrow @nogc {
-        return RequestSender!(Kind.connect)(context, fd, address, port);
+        return ConnectSender(context, fd, address, port);
     }
 
     auto close(socket_t fd) @safe nothrow @nogc {
-        return RequestSender!(Kind.close)(context, fd);
+        return CloseSender(context, fd);
     }
 
     auto nop() @safe nothrow @nogc {
-        return RequestSender!(Kind.nop)(context);
+        return NopSender(context);
     }
 }
 
-private enum Kind { timer, nop, recv, managedRecv, send, accept, connect, close }
+private struct RequestResult {
+    DWORD bytes;
+    DWORD error;
+    bool cancelled;
 
-private struct RequestSender(Kind kind) {
-    static if (kind == Kind.recv) {
-        alias Value = ubyte[];
-    } else static if (kind == Kind.managedRecv) {
-        alias Value = ManagedBuffer;
-    } else static if (kind == Kind.send || kind == Kind.nop) {
-        alias Value = int;
-    } else static if (kind == Kind.accept) {
-        alias Value = Client;
-    } else {
-        alias Value = void;
+    bool reportFailure(Receiver)(ref Receiver receiver, string message) const nothrow {
+        if (cancelled) {
+            receiver.setDone();
+            return true;
+        }
+        if (error != 0) {
+            receiver.setError(new WindowsException(error, message));
+            return true;
+        }
+        return false;
     }
+}
 
+private struct CancellableRequest(Operation, Receiver) {
     shared IOCPContext* context;
-    socket_t fd;
-    static if (kind == Kind.timer) {
-        Duration duration;
-    } else static if (kind == Kind.recv) {
-        ubyte[] buffer;
-        long offset;
-    } else static if (kind == Kind.managedRecv) {
-        uint length;
-    } else static if (kind == Kind.send) {
-        const(ubyte)[] buffer;
-        long offset;
-    } else static if (kind == Kind.connect) {
-        string address;
-        ushort port;
-    }
-
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
-        auto op = RequestOp!(kind, Receiver)(this, receiver);
-        return op;
-    }
-}
-
-private struct RequestOp(Kind kind, Receiver) {
-    RequestSender!kind sender;
+    Operation operation;
     Receiver receiver;
     Request request;
     shared StopCallback callback;
-
-    static if (kind == Kind.timer) {
-        WheelTimer timer;
-    }
-    static if (kind == Kind.recv || kind == Kind.managedRecv || kind == Kind.send) {
-        WSABuffer wsabuf;
-    }
-    static if (kind == Kind.recv || kind == Kind.managedRecv) {
-        DWORD flags;
-    }
-    static if (kind == Kind.managedRecv) {
-        ubyte[] received;
-    }
-    static if (kind == Kind.accept) {
-        enum addressLength = sockaddr_in.sizeof + 16;
-        ubyte[2 * addressLength] addresses;
-        socket_t accepted = cast(socket_t) INVALID_SOCKET;
-    }
-    static if (kind == Kind.connect) {
-        sockaddr_in target;
-    }
 
     @disable this(this);
     @disable this(ref return scope typeof(this) rhs);
 
     void start() @trusted nothrow scope {
-        request.fd = sender.fd;
         request.begin = &begin;
         request.stopped = &stopped;
         request.complete = &complete;
-        static if (kind == Kind.timer) {
-            auto deadline = MonoTime.currTime + (sender.duration > Duration.zero ? sender.duration : Duration.zero);
-            timer.userdata = TimerData(&request, deadline);
-        }
-        auto error = sender.context.post(request);
+        static if (__traits(hasMember, Operation, "prepare"))
+            operation.prepare(request);
+
+        auto error = context.post(request);
         if (error != 0)
             receiver.setError(new WindowsException(error, "PostQueuedCompletionStatus"));
     }
@@ -546,159 +518,360 @@ private struct RequestOp(Kind kind, Receiver) {
         return receiver.getStopToken().isStopRequested;
     }
 
-    private void wakeup() @trusted shared nothrow {
-        sender.context.signal(Packet.wakeup);
+    private void wakeup() @safe shared nothrow {
+        context.signal(Packet.wakeup);
     }
 
     private void begin() nothrow {
-        auto context = cast(IOCPContext*) sender.context;
         auto token = receiver.getStopToken();
         callback.register(token, &(cast(shared) this).wakeup);
-        if (stopped()) {
+        if (stopped())
             context.finish(&request, 0, ERROR_OPERATION_ABORTED);
-            return;
-        }
-
-        static if (kind == Kind.timer) {
-            context.addTimer(&request, &timer);
-        } else static if (kind == Kind.nop) {
-            context.finish(&request, 0, 0);
-        } else static if (kind == Kind.close) {
-            context.finish(&request, 0, closeOverlappedSocket(sender.fd));
-        } else {
-            static if (kind == Kind.recv || kind == Kind.send) {
-                if (sender.offset != 0) {
-                    context.finish(&request, 0, ERROR_INVALID_PARAMETER);
-                    return;
-                }
-                if (sender.buffer.length == 0) {
-                    context.finish(&request, 0, ERROR_OPERATION_ABORTED);
-                    return;
-                }
-            }
-            auto error = associate(sender.fd, context.port, context.contextId);
-            if (error != 0) {
-                context.finish(&request, 0, error);
-                return;
-            }
-            error = submit();
-            if (error == 0 || error == ERROR_IO_PENDING)
-                context.link(context.io, &request);
-            else
-                context.finish(&request, 0, error);
-        }
-    }
-
-    static if (kind == Kind.recv || kind == Kind.managedRecv || kind == Kind.send ||
-               kind == Kind.accept || kind == Kind.connect)
-    private DWORD submit() nothrow {
-        static if (kind == Kind.recv || kind == Kind.managedRecv) {
-            static if (kind == Kind.recv) {
-                auto buffer = sender.buffer;
-            } else {
-                enum uint bufferSize = 4096;
-                received = new ubyte[sender.length == 0 || sender.length > bufferSize ? bufferSize : sender.length];
-                auto buffer = received;
-            }
-            wsabuf = WSABuffer(cast(ULONG) (buffer.length > int.max ? int.max : buffer.length), cast(char*) buffer.ptr);
-            return WSARecv(sender.fd, &wsabuf, 1, null, &flags, &request.overlapped, null) == SOCKET_ERROR
-                ? WSAGetLastError() : 0;
-        } else static if (kind == Kind.send) {
-            auto length = sender.buffer.length > int.max ? int.max : sender.buffer.length;
-            wsabuf = WSABuffer(cast(ULONG) length, cast(char*) sender.buffer.ptr);
-            return WSASend(sender.fd, &wsabuf, 1, null, 0, &request.overlapped, null) == SOCKET_ERROR
-                ? WSAGetLastError() : 0;
-        } else static if (kind == Kind.accept) {
-            AcceptEx acceptEx;
-            auto error = getExtension(sender.fd, WSAID_ACCEPTEX, acceptEx);
-            if (error)
-                return error;
-            accepted = createOverlappedTCPSocket();
-            if (accepted == INVALID_SOCKET)
-                return WSAGetLastError();
-            DWORD bytes;
-            return acceptEx(sender.fd, accepted, addresses.ptr, 0, addressLength, addressLength,
-                &bytes, &request.overlapped) ? 0 : WSAGetLastError();
-        } else static if (kind == Kind.connect) {
-            import std.string : toStringz;
-            ConnectEx connectEx;
-            auto error = getExtension(sender.fd, WSAID_CONNECTEX, connectEx);
-            if (error)
-                return error;
-            target.sin_family = AF_INET;
-            target.sin_port = htons(sender.port);
-            target.sin_addr.s_addr = inet_addr(sender.address.toStringz);
-            if (target.sin_addr.s_addr == INADDR_NONE)
-                return WSAEINVAL;
-
-            sockaddr_in local;
-            int localLength = local.sizeof;
-            if (getsockname(sender.fd, cast(sockaddr*) &local, &localLength) == SOCKET_ERROR) {
-                local.sin_family = AF_INET;
-                local.sin_addr.s_addr = INADDR_ANY;
-                if (bind(sender.fd, cast(sockaddr*) &local, local.sizeof) == SOCKET_ERROR)
-                    return WSAGetLastError();
-            }
-            return connectEx(sender.fd, cast(sockaddr*) &target, target.sizeof, null, 0, null,
-                &request.overlapped) ? 0 : WSAGetLastError();
-        }
+        else
+            operation.begin(*context, request);
     }
 
     private void complete(DWORD bytes, DWORD error) nothrow {
         callback.dispose();
         const cancelled = error == ERROR_OPERATION_ABORTED || stopped() || request.cancellationRequested;
+        operation.complete(receiver, RequestResult(bytes, error, cancelled));
+    }
+}
 
-        static if (kind == Kind.accept) {
-            if (error == 0 && !cancelled) {
-                auto listener = sender.fd;
-                if (setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, &listener, listener.sizeof) == SOCKET_ERROR)
-                    error = WSAGetLastError();
+private struct TimerSender {
+    alias Value = void;
+    shared IOCPContext* context;
+    Duration duration;
 
-                Client client;
-                client.addrlen = client.addr.sizeof;
-                if (error == 0 && getpeername(accepted, &client.addr, &client.addrlen) == SOCKET_ERROR)
-                    error = WSAGetLastError();
-                if (error == 0) {
-                    client.socket = Socket(accepted);
-                    accepted = cast(socket_t) INVALID_SOCKET;
-                    receiver.setValueOrError(client);
-                    return;
-                }
-            }
-            if (accepted != INVALID_SOCKET)
-                closesocket(accepted);
-        } else static if (kind == Kind.connect) {
-            if (error == 0 && setsockopt(sender.fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null, 0) == SOCKET_ERROR)
-                error = WSAGetLastError();
-        }
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(TimerOperation, Receiver)(context, TimerOperation(duration), receiver);
+        return op;
+    }
+}
 
-        if (cancelled) {
+private struct TimerOperation {
+    Duration duration;
+    WheelTimer timer;
+
+    // Capture the deadline before the start packet waits in the port queue.
+    void prepare(ref Request request) nothrow {
+        auto deadline = MonoTime.currTime + (duration > Duration.zero ? duration : Duration.zero);
+        timer.userdata = TimerData(&request, deadline);
+    }
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.addTimer(&request, &timer);
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (!result.reportFailure(receiver, "IOCP Kind.timer"))
+            receiver.setValueOrError();
+    }
+}
+
+private struct NopSender {
+    alias Value = int;
+    shared IOCPContext* context;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(NopOperation, Receiver)(context, NopOperation(), receiver);
+        return op;
+    }
+}
+
+private struct NopOperation {
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.finish(&request, 0, 0);
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (!result.reportFailure(receiver, "IOCP Kind.nop"))
+            receiver.setValueOrError(0);
+    }
+}
+
+private struct CloseSender {
+    alias Value = void;
+    shared IOCPContext* context;
+    socket_t fd;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(CloseOperation, Receiver)(context, CloseOperation(fd), receiver);
+        return op;
+    }
+}
+
+private struct CloseOperation {
+    socket_t fd;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.finish(&request, 0, closeOverlappedSocket(fd));
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (!result.reportFailure(receiver, "IOCP Kind.close"))
+            receiver.setValueOrError();
+    }
+}
+
+private struct ReceiveSender {
+    alias Value = ubyte[];
+    shared IOCPContext* context;
+    socket_t fd;
+    ubyte[] buffer;
+    long offset;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(ReceiveOperation, Receiver)(
+            context, ReceiveOperation(fd, buffer, offset), receiver);
+        return op;
+    }
+}
+
+private struct ReceiveOperation {
+    socket_t fd;
+    ubyte[] buffer;
+    long offset;
+    OverlappedReceive receive;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        if (offset != 0)
+            context.finish(&request, 0, ERROR_INVALID_PARAMETER);
+        else if (buffer.length == 0)
+            context.finish(&request, 0, ERROR_OPERATION_ABORTED);
+        else
+            context.submitSocket(request, this);
+    }
+
+    DWORD submit(ref OVERLAPPED overlapped) nothrow {
+        return receive.submit(fd, buffer, overlapped);
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (result.reportFailure(receiver, "IOCP Kind.recv"))
+            return;
+        if (result.bytes == 0)
             receiver.setDone();
-        } else if (error != 0) {
-            receiver.setError(new WindowsException(error, "IOCP " ~ kind.stringof));
-        } else {
-            static if (kind == Kind.recv) {
-                if (bytes == 0)
-                    receiver.setDone();
-                else
-                    receiver.setValueOrError(sender.buffer[0 .. bytes]);
-            } else static if (kind == Kind.managedRecv) {
-                if (bytes == 0)
-                    receiver.setDone();
-                else {
-                    // Each receive owns its GC-backed slice. The buffer can outlive
-                    // the context, and releasing it drops that slice's reference.
-                    auto buffer = ManagedBuffer.adopt(
-                        delegate (scope ubyte[]) shared @safe nothrow @nogc {},
-                        received, bytes);
-                    receiver.setValueOrError(buffer);
-                }
-            } else static if (kind == Kind.send || kind == Kind.nop) {
-                receiver.setValueOrError(cast(int) bytes);
-            } else static if (kind != Kind.accept) {
-                receiver.setValueOrError();
+        else
+            receiver.setValueOrError(buffer[0 .. result.bytes]);
+    }
+}
+
+private struct ManagedReceiveSender {
+    alias Value = ManagedBuffer;
+    shared IOCPContext* context;
+    socket_t fd;
+    uint length;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(ManagedReceiveOperation, Receiver)(
+            context, ManagedReceiveOperation(fd, length), receiver);
+        return op;
+    }
+}
+
+private enum ManagedBuffer.Release emptyRelease = delegate (scope ubyte[]) shared @safe nothrow @nogc {};
+
+private struct ManagedReceiveOperation {
+    socket_t fd;
+    uint length;
+    OverlappedReceive receive;
+    ubyte[] buffer;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.submitSocket(request, this);
+    }
+
+    DWORD submit(ref OVERLAPPED overlapped) nothrow {
+        enum uint bufferSize = 4096;
+        buffer = new ubyte[length == 0 || length > bufferSize ? bufferSize : length];
+        return receive.submit(fd, buffer, overlapped);
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (result.reportFailure(receiver, "IOCP Kind.managedRecv"))
+            return;
+        if (result.bytes == 0) {
+            receiver.setDone();
+            return;
+        }
+
+        // Each receive owns its GC-backed slice, which can outlive the context.
+        auto managed = ManagedBuffer.adopt(emptyRelease, buffer, result.bytes);
+        receiver.setValueOrError(managed);
+    }
+}
+
+private struct OverlappedReceive {
+    WSABuffer wsabuf;
+    DWORD flags;
+
+    DWORD submit(socket_t fd, ubyte[] buffer, ref OVERLAPPED overlapped) nothrow {
+        wsabuf = describeBuffer(buffer);
+        return WSARecv(fd, &wsabuf, 1, null, &flags, &overlapped, null) == SOCKET_ERROR
+            ? WSAGetLastError() : 0;
+    }
+}
+
+private WSABuffer describeBuffer(const(ubyte)[] buffer) nothrow {
+    auto length = buffer.length > int.max ? int.max : buffer.length;
+    return WSABuffer(cast(ULONG) length, cast(char*) buffer.ptr);
+}
+
+private struct SendSender {
+    alias Value = int;
+    shared IOCPContext* context;
+    socket_t fd;
+    const(ubyte)[] buffer;
+    long offset;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(SendOperation, Receiver)(
+            context, SendOperation(fd, buffer, offset), receiver);
+        return op;
+    }
+}
+
+private struct SendOperation {
+    socket_t fd;
+    const(ubyte)[] buffer;
+    long offset;
+    WSABuffer wsabuf;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        if (offset != 0)
+            context.finish(&request, 0, ERROR_INVALID_PARAMETER);
+        else if (buffer.length == 0)
+            context.finish(&request, 0, ERROR_OPERATION_ABORTED);
+        else
+            context.submitSocket(request, this);
+    }
+
+    DWORD submit(ref OVERLAPPED overlapped) nothrow {
+        wsabuf = describeBuffer(buffer);
+        return WSASend(fd, &wsabuf, 1, null, 0, &overlapped, null) == SOCKET_ERROR
+            ? WSAGetLastError() : 0;
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (!result.reportFailure(receiver, "IOCP Kind.send"))
+            receiver.setValueOrError(cast(int) result.bytes);
+    }
+}
+
+private struct AcceptSender {
+    alias Value = Client;
+    shared IOCPContext* context;
+    socket_t fd;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(AcceptOperation, Receiver)(context, AcceptOperation(fd), receiver);
+        return op;
+    }
+}
+
+private struct AcceptOperation {
+    enum addressLength = sockaddr_in.sizeof + 16;
+    socket_t fd;
+    ubyte[2 * addressLength] addresses;
+    socket_t accepted = cast(socket_t) INVALID_SOCKET;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.submitSocket(request, this);
+    }
+
+    DWORD submit(ref OVERLAPPED overlapped) nothrow {
+        AcceptEx acceptEx;
+        auto error = getExtension(fd, WSAID_ACCEPTEX, acceptEx);
+        if (error != 0)
+            return error;
+        accepted = createOverlappedTCPSocket();
+        if (accepted == INVALID_SOCKET)
+            return WSAGetLastError();
+
+        DWORD bytes;
+        return acceptEx(fd, accepted, addresses.ptr, 0, addressLength, addressLength,
+            &bytes, &overlapped) ? 0 : WSAGetLastError();
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        Client client;
+        if (result.error == 0 && !result.cancelled) {
+            if (setsockopt(accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, &fd, fd.sizeof) == SOCKET_ERROR)
+                result.error = WSAGetLastError();
+
+            client.addrlen = client.addr.sizeof;
+            if (result.error == 0 && getpeername(accepted, &client.addr, &client.addrlen) == SOCKET_ERROR)
+                result.error = WSAGetLastError();
+
+            if (result.error == 0) {
+                client.socket = Socket(accepted);
+                accepted = cast(socket_t) INVALID_SOCKET;
             }
         }
+        if (accepted != INVALID_SOCKET)
+            closesocket(accepted);
+
+        if (!result.reportFailure(receiver, "IOCP Kind.accept"))
+            receiver.setValueOrError(client);
+    }
+}
+
+private struct ConnectSender {
+    alias Value = void;
+    shared IOCPContext* context;
+    socket_t fd;
+    string address;
+    ushort port;
+
+    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+        auto op = CancellableRequest!(ConnectOperation, Receiver)(
+            context, ConnectOperation(fd, address, port), receiver);
+        return op;
+    }
+}
+
+private struct ConnectOperation {
+    socket_t fd;
+    string address;
+    ushort port;
+    sockaddr_in target;
+
+    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+        context.submitSocket(request, this);
+    }
+
+    DWORD submit(ref OVERLAPPED overlapped) nothrow {
+        import std.string : toStringz;
+
+        ConnectEx connectEx;
+        auto error = getExtension(fd, WSAID_CONNECTEX, connectEx);
+        if (error != 0)
+            return error;
+        target.sin_family = AF_INET;
+        target.sin_port = htons(port);
+        target.sin_addr.s_addr = inet_addr(address.toStringz);
+        if (target.sin_addr.s_addr == INADDR_NONE)
+            return WSAEINVAL;
+
+        sockaddr_in local;
+        int localLength = local.sizeof;
+        if (getsockname(fd, cast(sockaddr*) &local, &localLength) == SOCKET_ERROR) {
+            local.sin_family = AF_INET;
+            local.sin_addr.s_addr = INADDR_ANY;
+            if (bind(fd, cast(sockaddr*) &local, local.sizeof) == SOCKET_ERROR)
+                return WSAGetLastError();
+        }
+        return connectEx(fd, cast(sockaddr*) &target, target.sizeof, null, 0, null,
+            &overlapped) ? 0 : WSAGetLastError();
+    }
+
+    void complete(Receiver)(ref Receiver receiver, RequestResult result) nothrow {
+        if (result.error == 0 && setsockopt(fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null, 0) == SOCKET_ERROR)
+            result.error = WSAGetLastError();
+
+        if (!result.reportFailure(receiver, "IOCP Kind.connect"))
+            receiver.setValueOrError();
     }
 }
 
