@@ -13,15 +13,17 @@ import core.stdc.stdlib : malloc, free;
 import core.sys.windows.mswsock : WSAID_ACCEPTEX, WSAID_CONNECTEX;
 import core.sys.windows.windows;
 import core.sys.windows.winsock2 : WSAIoctl;
+import core.thread : ThreadID;
 import core.time : Duration, MonoTime, msecs;
+import std.process : thisThreadID;
 import std.socket : socket_t;
 import std.windows.syserror : WindowsException;
 
 pragma(lib, "ws2_32");
 
-private struct WSABuffer {
+private struct WSABuffer(Byte) {
     ULONG len;
-    char* buf;
+    Byte* buf;
 }
 
 private struct SRWLock {
@@ -35,10 +37,10 @@ private extern (Windows) {
     alias ConnectEx = BOOL function(SOCKET, sockaddr*, int, void*, DWORD,
         DWORD*, OVERLAPPED*) nothrow @nogc;
     BOOL CancelIoEx(HANDLE handle, OVERLAPPED* overlapped) nothrow @nogc;
-    int WSARecv(SOCKET socket, WSABuffer* buffers, DWORD bufferCount,
+    int WSARecv(SOCKET socket, WSABuffer!ubyte* buffers, DWORD bufferCount,
         DWORD* bytesReceived, DWORD* flags, OVERLAPPED* overlapped,
         void* completionRoutine) nothrow @nogc;
-    int WSASend(SOCKET socket, WSABuffer* buffers, DWORD bufferCount,
+    int WSASend(SOCKET socket, WSABuffer!(const(ubyte))* buffers, DWORD bufferCount,
         DWORD* bytesSent, DWORD flags, OVERLAPPED* overlapped,
         void* completionRoutine) nothrow @nogc;
     SOCKET WSASocketW(int family, int type, int protocol, void* protocolInfo,
@@ -52,6 +54,51 @@ private enum Packet : ULONG_PTR {
     stop,
     start,
     socketCompletion
+}
+
+// Only the kernel port and outstanding count are shared with producers.
+// The handle value is fixed from construction until all requests have drained.
+private struct CompletionPort {
+    private immutable size_t handleValue;
+    private size_t outstanding;
+
+    static shared(CompletionPort) create() @trusted {
+        HANDLE handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0, 1);
+        if (handle is null)
+            throw new WindowsException(GetLastError(), "CreateIoCompletionPort");
+        return shared CompletionPort(cast(size_t) handle);
+    }
+
+    void close() shared @trusted nothrow {
+        if (handle !is null)
+            CloseHandle(handle);
+    }
+
+    HANDLE handle() shared const nothrow @nogc {
+        return cast(HANDLE) handleValue;
+    }
+
+    DWORD post(ref Request request) shared @system nothrow {
+        outstanding.atomicFetchAdd(1);
+        if (PostQueuedCompletionStatus(handle, 0, Packet.start, &request.overlapped))
+            return 0;
+        auto error = GetLastError();
+        outstanding.atomicFetchSub(1);
+        return error;
+    }
+
+    void wake() shared @safe nothrow {
+        signal(Packet.wakeup);
+    }
+
+    void stop() shared @safe nothrow {
+        signal(Packet.stop);
+    }
+
+    private void signal(Packet packet) shared @trusted nothrow {
+        if (!PostQueuedCompletionStatus(handle, 0, packet, null))
+            assert(0, "IOCP signal failed");
+    }
 }
 
 private enum SO_UPDATE_ACCEPT_CONTEXT = 0x700B;
@@ -76,7 +123,7 @@ private __gshared Association*[256] associations;
 
 // Windows socket handles are aligned. Use the higher bits for bucketing.
 private Association** findAssociation(socket_t fd) nothrow @nogc {
-    auto link = &associations[(cast(size_t) fd >> 2) % associations.length];
+    auto link = &associations[(fd >> 2) % associations.length];
     while (*link !is null && (*link).fd != fd)
         link = &(*link).next;
     return link;
@@ -122,7 +169,7 @@ private struct Request {
     socket_t fd;
     WheelTimer* timer;
     bool cancellationRequested;
-    void delegate() nothrow begin;
+    void delegate(scope ref IOCPContext) nothrow begin;
     bool delegate() nothrow stopped;
     void delegate(DWORD, DWORD) nothrow complete;
 }
@@ -143,16 +190,15 @@ private enum unitsPerTick = timerTick.total!"hnsecs";
 /// Use the library's socket ownership or close APIs to release associated sockets.
 /// The context must exclusively receive overlapped completions for those sockets.
 struct IOCPContext {
-    private HANDLE port;
+    private shared CompletionPort port;
     private ulong contextId;
-    private DWORD driverThread;
+    private ThreadID driverThread;
     private Request* io;
     private Request* timers;
     private TimingWheels!TimerData timerWheel;
     private MonoTime timerEpoch;
     private ulong timerEpochTime;
     private ulong nextTimerCheck;
-    private shared size_t outstanding;
     private bool running;
 
     @disable this(this);
@@ -160,38 +206,24 @@ struct IOCPContext {
 
     // The size parameter is accepted for compatibility with IOContext on Linux.
     // Windows uses an OS-managed completion queue.
-    static IOCPContext construct(uint size) @trusted {
-        auto port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0, 1);
-        if (port is null)
-            throw new WindowsException(GetLastError(), "CreateIoCompletionPort");
-        auto context = IOCPContext(port, lastContextId.atomicFetchAdd(1) + 1, GetCurrentThreadId());
+    static IOCPContext construct(uint size) @safe {
+        auto context = IOCPContext(CompletionPort.create(), lastContextId.atomicFetchAdd(1) + 1, thisThreadID);
         // The wheel requires a positive clock origin. Its clock is relative to MonoTime.
         context.timerWheel.initialize(1);
         return context;
     }
 
-    ~this() @trusted nothrow {
-        assert(!running && outstanding.atomicLoad == 0);
-        if (port !is null)
-            CloseHandle(port);
+    ~this() @safe nothrow {
+        assert(!running && port.outstanding.atomicLoad == 0);
+        port.close();
     }
 
     auto run(Sender)(Sender sender) @safe nothrow {
         return RunSender!Sender(&this, sender);
     }
 
-    private DWORD post(ref Request request) shared @trusted nothrow {
-        outstanding.atomicFetchAdd(1);
-        if (PostQueuedCompletionStatus((cast() this).port, 0, Packet.start, &request.overlapped))
-            return 0;
-        auto error = GetLastError();
-        outstanding.atomicFetchSub(1);
-        return error;
-    }
-
-    private void signal(Packet packet) shared @trusted nothrow {
-        if (!PostQueuedCompletionStatus((cast() this).port, 0, packet, null))
-            assert(0, "IOCP signal failed");
+    private void driveFromSender() @trusted {
+        drive();
     }
 
     private void drive() @system {
@@ -199,32 +231,32 @@ struct IOCPContext {
         scope (exit) running = false;
 
         bool stopping;
-        while (!stopping || outstanding.atomicLoad != 0) {
+        while (!stopping || port.outstanding.atomicLoad != 0) {
             expireTimers();
 
             DWORD bytes;
             ULONG_PTR key;
             OVERLAPPED* overlapped;
-            BOOL ok = GetQueuedCompletionStatus(port, &bytes, &key, &overlapped, waitTimeout());
+            BOOL ok = GetQueuedCompletionStatus(port.handle, &bytes, &key, &overlapped, waitTimeout());
             DWORD error = ok ? 0 : GetLastError();
             if (overlapped !is null) {
                 auto request = cast(Request*) overlapped;
                 if (key == Packet.start) {
                     if (stopping)
-                        (cast(shared) this).finish(request, 0, ERROR_OPERATION_ABORTED);
+                        finish(request, 0, ERROR_OPERATION_ABORTED);
                     else
-                        request.begin();
+                        request.begin(this);
                 } else {
                     assert(key == Packet.socketCompletion);
                     unlink(io, request);
-                    (cast(shared) this).finish(request, bytes, error);
+                    finish(request, bytes, error);
                 }
             } else if (ok) {
                 assert(key == Packet.wakeup || key == Packet.stop);
                 stopping = stopping || key == Packet.stop;
                 cancelStopped(stopping);
             } else if (error != WAIT_TIMEOUT) {
-                if (outstanding.atomicLoad != 0)
+                if (port.outstanding.atomicLoad != 0)
                     assert(0, "IOCP failed with outstanding operations");
                 throw new WindowsException(error, "GetQueuedCompletionStatus");
             }
@@ -247,7 +279,7 @@ struct IOCPContext {
                 assert(removed);
                 nextTimerCheck = 0;
                 unlink(timers, request);
-                (cast(shared) this).finish(request, 0, ERROR_OPERATION_ABORTED);
+                finish(request, 0, ERROR_OPERATION_ABORTED);
             }
             request = next;
         }
@@ -258,7 +290,7 @@ struct IOCPContext {
             return;
 
         auto now = MonoTime.currTime;
-        auto wheelNow = (cast(shared) this).nowOnWheel(now);
+        auto wheelNow = nowOnWheel(now);
         while (timers !is null) {
             auto checkTime = timerCheckTime();
             if (wheelNow < checkTime)
@@ -275,10 +307,10 @@ struct IOCPContext {
                 auto request = expired.userdata.request;
                 if (expired.userdata.deadline <= now) {
                     unlink(timers, request);
-                    (cast(shared) this).finish(request, 0, 0);
+                    finish(request, 0, 0);
                 } else {
                     // MonoTime can be finer than Duration's 100 ns units.
-                    (cast(shared) this).scheduleTimer(expired);
+                    scheduleTimer(expired);
                 }
                 expired = next;
             }
@@ -289,15 +321,15 @@ struct IOCPContext {
         if (timers is null)
             return INFINITE;
 
-        auto now = (cast(shared) this).nowOnWheel(MonoTime.currTime);
+        auto now = nowOnWheel(MonoTime.currTime);
         auto checkTime = timerCheckTime();
         if (now >= checkTime)
             return 0;
         return cast(DWORD) ((checkTime - now - 1) / unitsPerTick + 1);
     }
 
-    private ulong nowOnWheel(MonoTime time) shared nothrow {
-        return timerEpochTime + cast(ulong) (time - cast(MonoTime) timerEpoch).total!"hnsecs";
+    private ulong nowOnWheel(MonoTime time) nothrow {
+        return timerEpochTime + cast(ulong) (time - timerEpoch).total!"hnsecs";
     }
 
     private ulong timerCheckTime() nothrow {
@@ -310,7 +342,7 @@ struct IOCPContext {
     }
 
     // Start packets run on the driver thread, which owns the timer wheel and lists.
-    private void addTimer(Request* request, WheelTimer* timer) shared nothrow {
+    private void addTimer(Request* request, WheelTimer* timer) nothrow {
         auto now = MonoTime.currTime;
         if (timer.userdata.deadline <= now) {
             finish(request, 0, 0);
@@ -320,27 +352,27 @@ struct IOCPContext {
         if (timers is null) {
             // Idle time does not advance an empty wheel.
             timerEpoch = now;
-            timerEpochTime = (cast() timerWheel).currStdTime(timerTick);
+            timerEpochTime = timerWheel.currStdTime(timerTick);
         }
         request.timer = timer;
-        timers = cast(shared) link(cast(Request*) timers, request);
+        link(timers, request);
         scheduleTimer(timer);
     }
 
-    private void scheduleTimer(WheelTimer* timer) shared nothrow {
-        auto remaining = nowOnWheel(timer.userdata.deadline) - (cast() timerWheel).currStdTime(timerTick);
+    private void scheduleTimer(WheelTimer* timer) nothrow {
+        auto remaining = nowOnWheel(timer.userdata.deadline) - timerWheel.currStdTime(timerTick);
         auto ticks = remaining == 0 ? 1 : (remaining - 1) / unitsPerTick + 1;
-        auto scheduled = (cast() timerWheel).schedule(timer, ticks);
+        auto scheduled = timerWheel.schedule(timer, ticks);
         assert(scheduled);
         nextTimerCheck = 0;
     }
 
-    private static Request* link(Request* head, Request* request) nothrow {
+    private static void link(ref Request* head, Request* request) nothrow {
         request.prev = null;
         request.next = head;
         if (head !is null)
             head.prev = request;
-        return request;
+        head = request;
     }
 
     private static void unlink(ref Request* head, Request* request) nothrow {
@@ -353,21 +385,21 @@ struct IOCPContext {
         request.next = request.prev = null;
     }
 
-    private void submitSocket(Operation)(ref Request request, ref Operation operation) shared nothrow {
-        auto error = associate(operation.fd, cast(HANDLE) port, contextId);
+    private void submitSocket(Operation)(ref Request request, ref Operation operation) nothrow {
+        auto error = associate(operation.fd, port.handle, contextId);
         if (error == 0) {
             error = operation.submit(request.overlapped);
             if (error == 0 || error == ERROR_IO_PENDING) {
                 request.fd = operation.fd;
-                io = cast(shared) link(cast(Request*) io, &request);
+                link(io, &request);
                 return;
             }
         }
         finish(&request, 0, error);
     }
 
-    private void finish(Request* request, DWORD bytes, DWORD error) shared nothrow {
-        outstanding.atomicFetchSub(1);
+    private void finish(Request* request, DWORD bytes, DWORD error) nothrow {
+        port.outstanding.atomicFetchSub(1);
         request.complete(bytes, error);
     }
 }
@@ -377,14 +409,14 @@ private struct RunSender(Sender) {
     IOCPContext* context;
     Sender sender;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
         auto op = RunOp!(Sender, Receiver)(context, sender, receiver);
         return op;
     }
 }
 
 private struct RunOp(Sender, Receiver) {
-    import concurrency : justFrom, JustFromSender;
+    import concurrency : JustFromSender;
     import concurrency.operations.dofinally : DoFinallySender, doFinally;
     import concurrency.operations.whenall : WhenAllSender, whenAll;
     import concurrency.operations.withioscheduler : WithIOSchedulerSender, withIOScheduler;
@@ -393,7 +425,7 @@ private struct RunOp(Sender, Receiver) {
 
     alias Scheduled = WithIOSchedulerSender!(WithSchedulerSender!(Sender, IOCPScheduler), IOCPScheduler);
     alias Work = DoFinallySender!(Scheduled, void delegate() @safe nothrow shared);
-    alias Drive = JustFromSender!(void delegate() @trusted shared);
+    alias Drive = JustFromSender!(void delegate() @trusted);
     alias Op = OpType!(WhenAllSender!(Work, Drive), Receiver);
 
     IOCPContext* context;
@@ -402,43 +434,43 @@ private struct RunOp(Sender, Receiver) {
     @disable this(this);
     @disable this(ref return scope typeof(this) rhs);
 
-    this(IOCPContext* context, Sender sender, return Receiver receiver) @trusted return scope {
+    this(IOCPContext* context, Sender sender, return Receiver receiver) @safe return scope {
         this.context = context;
-        auto sharedContext = cast(shared) context;
-        auto scheduler = IOCPScheduler(sharedContext);
+        auto port = &context.port;
+        IOCPScheduler scheduler;
+        scheduler.port = port;
         op = whenAll(
-            sender.withScheduler(scheduler).withIOScheduler(scheduler).doFinally(() @safe nothrow shared {
-                sharedContext.signal(Packet.stop);
-            }),
-            justFrom(&(cast(shared) this).drive),
+            sender.withScheduler(scheduler).withIOScheduler(scheduler).doFinally(&port.stop),
+            // WhenAll starts Drive inline on the context's driver thread.
+            Drive(&context.driveFromSender),
         ).connect(receiver);
     }
 
-    private void drive() @trusted shared {
-        auto self = cast(RunOp*) &this;
-        self.context.drive();
-    }
-
-    void start() @trusted nothrow {
-        assert(context.driverThread == GetCurrentThreadId(), "IOCPContext must run on its constructing thread");
+    void start() @safe nothrow {
+        assert(context.driverThread == thisThreadID, "IOCPContext must run on its constructing thread");
         assert(!context.running, "IOCPContext already has a driver");
         op.start();
     }
 }
 
 struct IOCPScheduler {
-    private shared IOCPContext* context;
+    private shared CompletionPort* port;
+
+    this(shared IOCPContext* context) @safe nothrow @nogc {
+        if (context !is null)
+            port = &context.port;
+    }
 
     auto schedule() @safe nothrow @nogc {
         return scheduleAfter(Duration.zero);
     }
 
     auto scheduleAfter(Duration duration) @safe nothrow @nogc {
-        return TimerSender(context, duration);
+        return TimerSender(port, duration);
     }
 
     auto recv(socket_t fd, uint len = 0) @safe nothrow @nogc {
-        return ManagedReceiveSender(context, fd, len);
+        return ManagedReceiveSender(port, fd, len);
     }
 
     auto recv(socket_t fd, ubyte[] buffer, long offset = 0) @safe nothrow @nogc {
@@ -446,7 +478,7 @@ struct IOCPScheduler {
     }
 
     auto read(socket_t fd, ubyte[] buffer, long offset = 0) @safe nothrow @nogc {
-        return ReceiveSender(context, fd, buffer, offset);
+        return ReceiveSender(port, fd, buffer, offset);
     }
 
     auto send(socket_t fd, const(ubyte)[] buffer) @safe nothrow @nogc {
@@ -454,23 +486,23 @@ struct IOCPScheduler {
     }
 
     auto write(socket_t fd, const(ubyte)[] buffer, long offset = 0) @safe nothrow @nogc {
-        return SendSender(context, fd, buffer, offset);
+        return SendSender(port, fd, buffer, offset);
     }
 
     auto accept(socket_t fd) @safe nothrow @nogc {
-        return AcceptSender(context, fd);
+        return AcceptSender(port, fd);
     }
 
     auto connect(socket_t fd, string address, ushort port) @safe nothrow @nogc {
-        return ConnectSender(context, fd, address, port);
+        return ConnectSender(this.port, fd, address, port);
     }
 
     auto close(socket_t fd) @safe nothrow @nogc {
-        return CloseSender(context, fd);
+        return CloseSender(port, fd);
     }
 
     auto nop() @safe nothrow @nogc {
-        return NopSender(context);
+        return NopSender(port);
     }
 }
 
@@ -493,7 +525,7 @@ private struct RequestResult {
 }
 
 private struct CancellableRequest(Operation, Receiver) {
-    shared IOCPContext* context;
+    shared CompletionPort* port;
     Operation operation;
     Receiver receiver;
     Request request;
@@ -503,13 +535,14 @@ private struct CancellableRequest(Operation, Receiver) {
     @disable this(ref return scope typeof(this) rhs);
 
     void start() @trusted nothrow scope {
+        // The driver borrows this operation until its terminal completion.
         request.begin = &begin;
         request.stopped = &stopped;
         request.complete = &complete;
         static if (__traits(hasMember, Operation, "prepare"))
             operation.prepare(request);
 
-        auto error = context.post(request);
+        auto error = port.post(request);
         if (error != 0)
             receiver.setError(new WindowsException(error, "PostQueuedCompletionStatus"));
     }
@@ -518,17 +551,13 @@ private struct CancellableRequest(Operation, Receiver) {
         return receiver.getStopToken().isStopRequested;
     }
 
-    private void wakeup() @safe shared nothrow {
-        context.signal(Packet.wakeup);
-    }
-
-    private void begin() nothrow {
+    private void begin(scope ref IOCPContext context) nothrow {
         auto token = receiver.getStopToken();
-        callback.register(token, &(cast(shared) this).wakeup);
+        callback.register(token, &port.wake);
         if (stopped())
             context.finish(&request, 0, ERROR_OPERATION_ABORTED);
         else
-            operation.begin(*context, request);
+            operation.begin(context, request);
     }
 
     private void complete(DWORD bytes, DWORD error) nothrow {
@@ -540,11 +569,11 @@ private struct CancellableRequest(Operation, Receiver) {
 
 private struct TimerSender {
     alias Value = void;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     Duration duration;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
-        auto op = CancellableRequest!(TimerOperation, Receiver)(context, TimerOperation(duration), receiver);
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = CancellableRequest!(TimerOperation, Receiver)(completionPort, TimerOperation(duration), receiver);
         return op;
     }
 }
@@ -559,7 +588,7 @@ private struct TimerOperation {
         timer.userdata = TimerData(&request, deadline);
     }
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.addTimer(&request, &timer);
     }
 
@@ -571,16 +600,16 @@ private struct TimerOperation {
 
 private struct NopSender {
     alias Value = int;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
-        auto op = CancellableRequest!(NopOperation, Receiver)(context, NopOperation(), receiver);
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = CancellableRequest!(NopOperation, Receiver)(completionPort, NopOperation(), receiver);
         return op;
     }
 }
 
 private struct NopOperation {
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.finish(&request, 0, 0);
     }
 
@@ -592,11 +621,11 @@ private struct NopOperation {
 
 private struct CloseSender {
     alias Value = void;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
-        auto op = CancellableRequest!(CloseOperation, Receiver)(context, CloseOperation(fd), receiver);
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = CancellableRequest!(CloseOperation, Receiver)(completionPort, CloseOperation(fd), receiver);
         return op;
     }
 }
@@ -604,7 +633,7 @@ private struct CloseSender {
 private struct CloseOperation {
     socket_t fd;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.finish(&request, 0, closeOverlappedSocket(fd));
     }
 
@@ -616,14 +645,14 @@ private struct CloseOperation {
 
 private struct ReceiveSender {
     alias Value = ubyte[];
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
     ubyte[] buffer;
     long offset;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
         auto op = CancellableRequest!(ReceiveOperation, Receiver)(
-            context, ReceiveOperation(fd, buffer, offset), receiver);
+            completionPort, ReceiveOperation(fd, buffer, offset), receiver);
         return op;
     }
 }
@@ -634,7 +663,7 @@ private struct ReceiveOperation {
     long offset;
     OverlappedReceive receive;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         if (offset != 0)
             context.finish(&request, 0, ERROR_INVALID_PARAMETER);
         else if (buffer.length == 0)
@@ -659,13 +688,13 @@ private struct ReceiveOperation {
 
 private struct ManagedReceiveSender {
     alias Value = ManagedBuffer;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
     uint length;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
         auto op = CancellableRequest!(ManagedReceiveOperation, Receiver)(
-            context, ManagedReceiveOperation(fd, length), receiver);
+            completionPort, ManagedReceiveOperation(fd, length), receiver);
         return op;
     }
 }
@@ -678,7 +707,7 @@ private struct ManagedReceiveOperation {
     OverlappedReceive receive;
     ubyte[] buffer;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.submitSocket(request, this);
     }
 
@@ -703,7 +732,7 @@ private struct ManagedReceiveOperation {
 }
 
 private struct OverlappedReceive {
-    WSABuffer wsabuf;
+    WSABuffer!ubyte wsabuf;
     DWORD flags;
 
     DWORD submit(socket_t fd, ubyte[] buffer, ref OVERLAPPED overlapped) nothrow {
@@ -713,21 +742,21 @@ private struct OverlappedReceive {
     }
 }
 
-private WSABuffer describeBuffer(const(ubyte)[] buffer) nothrow {
+private WSABuffer!Byte describeBuffer(Byte)(return scope Byte[] buffer) @safe nothrow {
     auto length = buffer.length > int.max ? int.max : buffer.length;
-    return WSABuffer(cast(ULONG) length, cast(char*) buffer.ptr);
+    return WSABuffer!Byte(cast(ULONG) length, &buffer[0]);
 }
 
 private struct SendSender {
     alias Value = int;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
     const(ubyte)[] buffer;
     long offset;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
         auto op = CancellableRequest!(SendOperation, Receiver)(
-            context, SendOperation(fd, buffer, offset), receiver);
+            completionPort, SendOperation(fd, buffer, offset), receiver);
         return op;
     }
 }
@@ -736,9 +765,9 @@ private struct SendOperation {
     socket_t fd;
     const(ubyte)[] buffer;
     long offset;
-    WSABuffer wsabuf;
+    WSABuffer!(const(ubyte)) wsabuf;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         if (offset != 0)
             context.finish(&request, 0, ERROR_INVALID_PARAMETER);
         else if (buffer.length == 0)
@@ -761,11 +790,11 @@ private struct SendOperation {
 
 private struct AcceptSender {
     alias Value = Client;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
-        auto op = CancellableRequest!(AcceptOperation, Receiver)(context, AcceptOperation(fd), receiver);
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
+        auto op = CancellableRequest!(AcceptOperation, Receiver)(completionPort, AcceptOperation(fd), receiver);
         return op;
     }
 }
@@ -774,9 +803,9 @@ private struct AcceptOperation {
     enum addressLength = sockaddr_in.sizeof + 16;
     socket_t fd;
     ubyte[2 * addressLength] addresses;
-    socket_t accepted = cast(socket_t) INVALID_SOCKET;
+    socket_t accepted;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.submitSocket(request, this);
     }
 
@@ -806,7 +835,7 @@ private struct AcceptOperation {
 
             if (result.error == 0) {
                 client.socket = Socket(accepted);
-                accepted = cast(socket_t) INVALID_SOCKET;
+                accepted = socket_t.init;
             }
         }
         if (accepted != INVALID_SOCKET)
@@ -819,14 +848,14 @@ private struct AcceptOperation {
 
 private struct ConnectSender {
     alias Value = void;
-    shared IOCPContext* context;
+    shared CompletionPort* completionPort;
     socket_t fd;
     string address;
     ushort port;
 
-    auto connect(Receiver)(return Receiver receiver) @trusted return scope {
+    auto connect(Receiver)(return Receiver receiver) @safe return scope {
         auto op = CancellableRequest!(ConnectOperation, Receiver)(
-            context, ConnectOperation(fd, address, port), receiver);
+            completionPort, ConnectOperation(fd, address, port), receiver);
         return op;
     }
 }
@@ -837,7 +866,7 @@ private struct ConnectOperation {
     ushort port;
     sockaddr_in target;
 
-    void begin(ref shared IOCPContext context, ref Request request) nothrow {
+    void begin(scope ref IOCPContext context, ref Request request) nothrow {
         context.submitSocket(request, this);
     }
 
@@ -875,10 +904,10 @@ private struct ConnectOperation {
     }
 }
 
-private DWORD getExtension(F)(socket_t fd, const ref GUID guid, out F functionPointer) nothrow {
+private DWORD getExtension(F)(socket_t fd, GUID guid, out F functionPointer) nothrow {
     enum SIO_GET_EXTENSION_FUNCTION_POINTER = 0xC8000006;
     DWORD bytes;
-    if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, cast(void*) &guid, GUID.sizeof,
+    if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, GUID.sizeof,
             &functionPointer, F.sizeof, &bytes, null, null) == SOCKET_ERROR)
         return WSAGetLastError();
     return 0;
