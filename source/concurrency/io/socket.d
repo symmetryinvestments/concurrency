@@ -42,10 +42,15 @@ auto rawTCPSocket() @trusted {
         enum SOCK_NONBLOCK = 0x800;
         socket_t sock = cast(socket_t) socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     } else version(Windows) {
-        socket_t sock = cast(socket_t) socket(AF_INET, SOCK_STREAM, 0);
+        import concurrency.io.iocp : createOverlappedTCPSocket;
+        socket_t sock = createOverlappedTCPSocket();
+        if (sock == INVALID_SOCKET)
+            throw new Exception("WSASocketW failed");
         uint nonblocking_long = 1;
-        if (ioctlsocket(sock, FIONBIO, &nonblocking_long) == SOCKET_ERROR)
+        if (ioctlsocket(sock, FIONBIO, &nonblocking_long) == SOCKET_ERROR) {
+            closeSocket(sock);
             throw new Exception("ioctlsocket failed");
+        }
     }
 
     if (sock == -1)
@@ -114,8 +119,8 @@ auto listenTcp(string address = "", ushort port = 0, int backlog = 128) @trusted
 auto closeSocket(socket_t sock) @trusted {
     import core.sys.posix.unistd;
     version(Windows) {
-        import core.sys.windows.windows;
-        closesocket(sock);
+        import concurrency.io.iocp : closeOverlappedSocket;
+        closeOverlappedSocket(sock);
     } else
         close(sock);
 }
@@ -173,26 +178,17 @@ SocketPair socketPair() @trusted {
     {
         // We do not have socketpair() on Windows, just manually create a
         // pair of sockets connected over some localhost port.
-        socket_t[2] result;
-
-        import core.sys.windows.windows;
-
-        socket_t sock = cast(socket_t) socket(AF_INET, SOCK_STREAM, 0);
-        uint nonblocking_long = 1;
-        if (ioctlsocket(sock, FIONBIO, &nonblocking_long) == SOCKET_ERROR)
-            throw new Exception("ioctlsocket failed");
-
         auto listener = new TcpSocket();
+        scope (exit) listener.close();
         listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
         listener.bind(new InternetAddress(INADDR_LOOPBACK, InternetAddress.PORT_ANY));
-        auto addr = listener.localAddress;
         listener.listen(1);
 
-        result[0] = (new TcpSocket(addr)).handle;
-        result[1] = listener.accept().handle;
+        auto client = new TcpSocket(listener.localAddress);
+        scope (failure) client.close();
+        auto server = listener.accept();
 
-        listener.close();
-        return SocketPair(Socket(result[0]), Socket(result[1]));
+        return SocketPair(Socket(client.release()), Socket(server.release()));
     } else {
         static assert(false);
     }

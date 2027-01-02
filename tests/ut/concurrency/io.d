@@ -8,7 +8,7 @@ import concurrency.operations;
 import std.typecons : tuple;
 import core.time : msecs, seconds;
 
-version (linux):
+static if (is(IOContext)) {
 
 @safe
 @("Schedule.single")
@@ -94,23 +94,21 @@ unittest {
 }
 
 @safe
-@("buffer.ring.recv.unconnected")
+@("buffer.recv.unconnected")
 unittest {
     import concurrency.io.socket;
-    import concurrency.sender;
-    import std.socket;
-    import std.exception : ErrnoException;
 
     auto socket = listenTcp("127.0.0.1", 0);
     auto io = IOContext.construct(16);
 
-    io.run(
+    auto result = io.run(
         recvAsync(socket, 1024).then((ref ManagedBuffer buffer) {})
-    ).syncWait().assumeOk.shouldThrowWithMessage!(ErrnoException)("Read failed (Transport endpoint is not connected)");
+    ).syncWait();
+    result.isError.should == true;
 }
 
 @safe
-@("buffer.ring.recv.pair")
+@("buffer.recv.pair")
 unittest {
     import concurrency.io.socket;
     import concurrency.io : ManagedBuffer;
@@ -157,4 +155,45 @@ unittest {
                 })
         )
     ).syncWait().assumeOk;
+}
+
+@safe
+@("schedule.crossThread")
+unittest {
+    import concurrency.thread : ThreadSender;
+    import std.process : thisThreadID;
+
+    immutable driverThread = thisThreadID;
+    auto io = IOContext.construct(4);
+    auto result = io.run(
+        ThreadSender()
+            .then(() @safe shared => thisThreadID != driverThread)
+            .letValue((bool onWorker) {
+                immutable startedOnWorker = onWorker;
+                return Schedule().then(() @safe shared => startedOnWorker && thisThreadID == driverThread);
+            })
+    ).syncWait();
+    result.value.should == true;
+}
+
+@safe
+@("timer.cancel")
+unittest {
+    auto io = IOContext.construct(4);
+    io.run(ScheduleAfter(5_000.msecs).stopWhen(Schedule()))
+        .syncWait().isCancelled.should == true;
+}
+
+@safe
+@("recv.cancel.pending")
+unittest {
+    import concurrency.io.socket;
+
+    auto sockets = socketPair();
+    auto io = IOContext.construct(4);
+    ubyte[8] buffer;
+    auto receive = recvAsync(sockets.a, buffer[]);
+    io.run(receive.stopWhen(ScheduleAfter(25.msecs)))
+        .syncWait().isCancelled.should == true;
+}
 }
