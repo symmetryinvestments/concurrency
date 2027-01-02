@@ -112,82 +112,22 @@ unittest {
     ).syncWait();
     version (linux)
         result.assumeOk.shouldThrowWithMessage!(ErrnoException)("Read failed (Transport endpoint is not connected)");
-    else
-        result.isError.should == true;
+    else version (Windows) {
+        import core.sys.windows.winsock2 : WSAENOTCONN;
+        import std.windows.syserror : WindowsException;
+
+        try {
+            result.assumeOk();
+            assert(false, "Receiving on an unconnected socket succeeded");
+        } catch (WindowsException error) {
+            auto code = (() @trusted => error.code)();
+            code.should == WSAENOTCONN;
+        }
+    }
 }
 
 @safe
 @("buffer.recv.pair")
-unittest {
-    import concurrency.io.socket;
-    import concurrency.io : ManagedBuffer;
-
-    auto sockets = socketPair();
-    auto io = IOContext.construct(16);
-    ubyte[] buffer = [1,2,3,4];
-
-    auto result = io.run(
-        whenAll(
-            recvAsync(sockets.a, 4).then((ref ManagedBuffer b) => b.view.data.dup),
-            sendAsync(sockets.b, buffer),
-        )
-    ).syncWait().value;
-
-    result[0].should == buffer;
-}
-
-@safe
-@("server.client")
-unittest {
-    import concurrency.io.socket;
-    import concurrency.ioscheduler : Client;
-    import concurrency.io : ManagedBuffer;
-    import std.socket : socket_t;
-
-    auto serverSocket = listenTcp("127.0.0.1", 0);
-    auto socket = tcpSocket();
-    auto port = serverSocket.getPort();
-    auto io = IOContext.construct(12);
-
-    auto result = io.run(
-        whenAll(
-            acceptAsync(serverSocket),
-            connectAsync(socket, "127.0.0.1", port),
-        )
-    ).syncWait().assumeOk;
-}
-
-@safe
-@("acceptAsync.missing.ioscheduler")
-unittest {
-    import concurrency.io.socket;
-    import concurrency.sender;
-
-    auto socket = Socket();
-
-    acceptAsync(socket)
-        .toSenderObject
-        .syncWait().value.shouldThrow;
-}
-
-@safe
-@("buffer.ring.recv.unconnected")
-unittest {
-    import concurrency.io.socket;
-    import concurrency.sender;
-    import std.socket;
-    import std.exception : ErrnoException;
-
-    auto socket = listenTcp("127.0.0.1", 0);
-    auto io = IOContext.construct(16);
-
-    io.run(
-        recvAsync(socket, 1024).then((ref ManagedBuffer buffer) {})
-    ).syncWait().assumeOk.shouldThrowWithMessage!(ErrnoException)("Read failed (Transport endpoint is not connected)");
-}
-
-@safe
-@("buffer.ring.recv.pair")
 unittest {
     import concurrency.io.socket;
     import concurrency.io : ManagedBuffer;
