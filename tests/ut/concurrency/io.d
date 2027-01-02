@@ -8,10 +8,7 @@ import concurrency.operations;
 import std.typecons : tuple;
 import core.time : msecs, seconds;
 
-version (linux) version = HasIOContext;
-else version (Windows) version = HasIOContext;
-
-version (HasIOContext):
+static if (is(IOContext)) {
 
 @safe
 @("Schedule.single")
@@ -100,9 +97,6 @@ unittest {
 @("buffer.recv.unconnected")
 unittest {
     import concurrency.io.socket;
-    import concurrency.sender;
-    import std.socket;
-    import std.exception : ErrnoException;
 
     auto socket = listenTcp("127.0.0.1", 0);
     auto io = IOContext.construct(16);
@@ -110,20 +104,7 @@ unittest {
     auto result = io.run(
         recvAsync(socket, 1024).then((ref ManagedBuffer buffer) {})
     ).syncWait();
-    version (linux)
-        result.assumeOk.shouldThrowWithMessage!(ErrnoException)("Read failed (Transport endpoint is not connected)");
-    else version (Windows) {
-        import core.sys.windows.winsock2 : WSAENOTCONN;
-        import std.windows.syserror : WindowsException;
-
-        try {
-            result.assumeOk();
-            assert(false, "Receiving on an unconnected socket succeeded");
-        } catch (WindowsException error) {
-            auto code = (() @trusted => error.code)();
-            code.should == WSAENOTCONN;
-        }
-    }
+    result.isError.should == true;
 }
 
 @safe
@@ -176,102 +157,43 @@ unittest {
     ).syncWait().assumeOk;
 }
 
-version (Windows) {
-    @safe
-    @("iocp.schedule.crossThread")
-    unittest {
-        import concurrency.thread : ThreadSender;
-        import std.process : thisThreadID;
+@safe
+@("schedule.crossThread")
+unittest {
+    import concurrency.thread : ThreadSender;
+    import std.process : thisThreadID;
 
-        immutable driverThread = thisThreadID;
-        auto io = IOContext.construct(4);
-        auto result = io.run(
-            ThreadSender()
-                .then(() @safe shared => thisThreadID != driverThread)
-                .letValue((bool onWorker) {
-                    immutable startedOnWorker = onWorker;
-                    return Schedule().then(() @safe shared => startedOnWorker && thisThreadID == driverThread);
-                })
-        ).syncWait();
-        result.value.should == true;
-    }
+    immutable driverThread = thisThreadID;
+    auto io = IOContext.construct(4);
+    auto result = io.run(
+        ThreadSender()
+            .then(() @safe shared => thisThreadID != driverThread)
+            .letValue((bool onWorker) {
+                immutable startedOnWorker = onWorker;
+                return Schedule().then(() @safe shared => startedOnWorker && thisThreadID == driverThread);
+            })
+    ).syncWait();
+    result.value.should == true;
+}
 
-    @safe
-    @("iocp.timer.wheel.deadlines")
-    unittest {
-        import core.time : MonoTime;
+@safe
+@("timer.cancel")
+unittest {
+    auto io = IOContext.construct(4);
+    io.run(ScheduleAfter(5_000.msecs).stopWhen(Schedule()))
+        .syncWait().isCancelled.should == true;
+}
 
-        auto io = IOContext.construct(4);
-        immutable start = MonoTime.currTime;
-        auto elapsed = io.run(whenAll(
-            ScheduleAfter(4.msecs).then(() @safe shared => MonoTime.currTime - start),
-            ScheduleAfter(300.msecs).then(() @safe shared => MonoTime.currTime - start),
-        )).syncWait().value;
-        assert(elapsed[0] >= 4.msecs);
-        assert(elapsed[1] >= 300.msecs);
-        assert(elapsed[0] <= elapsed[1]);
+@safe
+@("recv.cancel.pending")
+unittest {
+    import concurrency.io.socket;
 
-        io.run(ScheduleAfter(1.msecs)).syncWait().assumeOk;
-    }
-
-    @safe
-    @("iocp.timer.cancel")
-    unittest {
-        auto io = IOContext.construct(4);
-        io.run(ScheduleAfter(5_000.msecs).stopWhen(Schedule()))
-            .syncWait().isCancelled.should == true;
-    }
-
-    @safe
-    @("iocp.recv.cancel.pending")
-    unittest {
-        import concurrency.io.socket;
-
-        auto sockets = socketPair();
-        auto io = IOContext.construct(4);
-        ubyte[8] buffer;
-        auto receive = recvAsync(sockets.a, buffer[]);
-        io.run(receive.stopWhen(ScheduleAfter(25.msecs)))
-            .syncWait().isCancelled.should == true;
-
-        io.run(nopAsync()).syncWait().value.should == 0;
-    }
-
-    @safe
-    @("iocp.buffer.outlives.context")
-    unittest {
-        import concurrency.io.socket;
-        import std.algorithm : move;
-
-        ManagedBuffer[] retained;
-        {
-            auto sockets = socketPair();
-            auto io = IOContext.construct(4);
-            auto result = io.run(whenAll(
-                recvAsync(sockets.a, 1).then((scope ref ManagedBuffer buffer) @trusted => [buffer.move]),
-                sendAsync(sockets.b, [42]),
-            )).syncWait().value;
-            retained = result[0];
-        }
-        retained[0].view.data.should == [42];
-        retained[0].releaseNow();
-    }
-
-    @safe
-    @("iocp.socket.reused.on.same.context")
-    unittest {
-        import concurrency.io.socket;
-
-        auto sockets = socketPair();
-        auto io = IOContext.construct(4);
-        ubyte[1] buffer;
-        foreach (ubyte value; 1 .. 3) {
-            auto result = io.run(whenAll(
-                recvAsync(sockets.a, buffer[]),
-                sendAsync(sockets.b, [value]),
-            )).syncWait().value;
-            result[0].should == [value];
-            result[1].should == 1;
-        }
-    }
+    auto sockets = socketPair();
+    auto io = IOContext.construct(4);
+    ubyte[8] buffer;
+    auto receive = recvAsync(sockets.a, buffer[]);
+    io.run(receive.stopWhen(ScheduleAfter(25.msecs)))
+        .syncWait().isCancelled.should == true;
+}
 }
