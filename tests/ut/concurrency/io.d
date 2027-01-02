@@ -144,7 +144,7 @@ unittest {
     import concurrency.io : ManagedBuffer;
     import std.socket : socket_t;
 
-    auto fd = listenTcp("127.0.0.1", 0);
+    auto serverSocket = listenTcp("127.0.0.1", 0);
     auto socket = tcpSocket();
     auto port = serverSocket.getPort();
     auto io = IOContext.construct(12);
